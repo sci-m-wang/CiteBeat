@@ -53,15 +53,30 @@ function makeWorld(over = {}) {
     },
     // Date-sorted (scisbd=1) pages keyed by citesId -> start -> { items, next }
     gsRecent: {},
+    // view_citation detail pages keyed by citation_for_view id -> array of merged titles
+    gsDetails: {},
     gsMode: 'ok',   // ok | captcha | sorry429 | throw | unknown | empty | repeat
     s2Mode: 'ok',   // ok | 429
     profileMode: 'ok',
     s2ProfileMode: 'ok',
-    log: { gsPages: [], s2Cites: [], profile: 0, s2Author: 0 }
+    log: { gsPages: [], gsDetails: [], s2Cites: [], profile: 0, s2Author: 0 }
   };
   Object.assign(w, over);
 
   w.handler = async (url) => {
+    if (/scholar\.google\.com\/citations\?.*view_op=view_citation/.test(url)) {
+      const m = /citation_for_view=([^&]+)/.exec(url);
+      const id = m ? decodeURIComponent(m[1]) : '';
+      w.log.gsDetails.push(id);
+      if (w.gsMode === 'captcha') return { body: CAPTCHA };
+      if (w.gsMode === 'sorry429') return { status: 429, body: SORRY };
+      if (w.gsMode === 'throw') throw new TypeError('Failed to fetch');
+      if (w.gsMode === 'unknown') return { body: UNKNOWN };
+      const row = w.gsPapers.find(p => 'U:' + p.id === id);
+      const titles = w.gsDetails[id] || (row ? [row.title] : ['Unknown Title']);
+      const snips = titles.map(t => `<div class="gsc_oci_merged_snippet"><div><a href="/scholar?cluster=1">${t}</a></div><div>Authors</div></div>`).join('');
+      return { body: `<html><body><div id="gsc_oci_title">${titles[0]}</div><div class="gsc_oci_value">${snips}</div></body></html>` };
+    }
     if (/scholar\.google\.com\/citations\?/.test(url)) {
       w.log.profile++;
       if (w.profileMode === 'captcha') return { body: CAPTCHA };
@@ -112,7 +127,7 @@ function makeWorld(over = {}) {
     }
     return { status: 404, body: '' };
   };
-  w.reset = () => { w.log = { gsPages: [], s2Cites: [], profile: 0, s2Author: 0 }; };
+  w.reset = () => { w.log = { gsPages: [], gsDetails: [], s2Cites: [], profile: 0, s2Author: 0 }; };
   return w;
 }
 
@@ -141,7 +156,8 @@ let world, env;
   env = await makeEnv(base(), world.handler);
   const ok = await env.mod.updateCitations({ crossCheckForce: true });
   await settle(env);
-  // Need one more tick because CC_GS_PAGES_PER_TICK = 2 (Beta 1 page + Alpha 1/2 pages -> tick 2 finishes Alpha).
+  // Tick 1 spent 1 detail page (Alpha has comma citesId + Delta unmatched S2) + Beta (1 page);
+  // Tick 2 finishes Alpha's 2 GS pages.
   ago(env);
   await env.mod.ccTick({ force: true });
   const s = cc(env).summary;
@@ -245,6 +261,46 @@ let world, env;
     JSON.stringify(cc(e3).summary));
 }
 
+// ---- 4b. Automatic GS merged-version resolution (MM-InstructEval + MM-BigBench) ----
+{
+  say('[4b] automatic GS merged-version detection eliminates renamed-version double counting');
+  const wM = makeWorld({
+    gsPapers: [
+      { id: 'mm', title: 'MM-InstructEval: Zero-Shot Evaluation', n: 5, cites: '8563194653570106404,15914121643855921204' }
+    ],
+    s2Papers: [
+      { paperId: 's_inst', title: 'MM-InstructEval: Zero-Shot Evaluation', citationCount: 3 },
+      { paperId: 's_big', title: 'MM-BigBench: Earlier Preprint Version', citationCount: 3 }
+    ],
+    gsDetails: {
+      'U:mm': ['MM-InstructEval: Zero-Shot Evaluation', 'MM-BigBench: Earlier Preprint Version']
+    },
+    // GS merged cites: {C1, C2, C3, C4, C5}
+    // S2 MM-InstructEval: {C1, C2, C6}  (C6 is S2-only)
+    // S2 MM-BigBench:     {C3, C4, C7}  (C7 is S2-only; C3/C4 already in GS!)
+    // Exact deduplicated union = {C1..C7} = 7 (NOT 5+1 + 3 = 9!)
+    gsCites: { '8563194653570106404,15914121643855921204': { 0: { items: ['Work C1', 'Work C2', 'Work C3', 'Work C4', 'Work C5'], next: null } } },
+    s2Cites: {
+      s_inst: ['Work C1', 'Work C2', 'Work C6'],
+      s_big: ['Work C3', 'Work C4', 'Work C7']
+    }
+  });
+  const eM = await makeEnv(base(), wM.handler);
+  await eM.mod.updateCitations({ crossCheckForce: true });
+  await settle(eM);
+  // Detail check runs first (1 request) -> folds s_big into MM-InstructEval -> fetches both S2 lists + 1 GS list!
+  check('detail page fetched once for comma-citesId GS paper', eq(wM.log.gsDetails, ['U:mm']), JSON.stringify(wM.log.gsDetails));
+  check('both S2 versions folded into 1 target (no orphan MM-BigBench)', Object.keys(cc(eM).targets).length === 1 && cc(eM).summary.rows[0].mergedS2Count === 2, JSON.stringify(cc(eM).summary.rows));
+  check('exact deduplicated CiteBeat total is 7 (no double counting of C3/C4)', eM.store.citations === '7' && cc(eM).summary.both === 4 && cc(eM).summary.s2Only === 2 && cc(eM).summary.gsOnly === 1, JSON.stringify(cc(eM).summary));
+  check('absorbed s_big entry was pruned from baselinePapers (no fake -3 drop)', !eM.store.baselinePapers['s:s_big'] && Object.keys(eM.store.baselinePapers).length === 1, JSON.stringify(eM.store.baselinePapers));
+
+  // Subsequent refresh: gsAliases is cached -> 0 detail requests!
+  wM.reset(); ago(eM);
+  await eM.mod.updateCitations();
+  await settle(eM);
+  check('cached gsAliases costs 0 detail requests on subsequent refreshes', wM.log.gsDetails.length === 0 && wM.log.gsPages.length === 0);
+}
+
 // ---- 5. Long Scholar list resumes across service-worker restart (capped at 2 pages/tick) ----
 {
   say('[5] long list batches at 2 Scholar pages/tick and resumes cleanly across restarts');
@@ -278,7 +334,7 @@ let world, env;
   await e.mod.updateCitations();
   await settle(e);
   const st = cc(e);
-  check('stopped after 1 blocked Scholar page', w.log.gsPages.length === 1);
+  check('stopped after 1 blocked Scholar request', w.log.gsPages.length + w.log.gsDetails.length === 1, JSON.stringify({ p: w.log.gsPages, d: w.log.gsDetails }));
   check('immediate lower bound (4+2+7+5=18) preserved even while GS citing pages blocked', e.store.citations === '18', `citations=${e.store.citations}`);
   check('backoff is ~2 hours and status is blocked', st.blocked.gs - Date.now() > 1.9 * HOUR && st.status.state === 'blocked');
 
@@ -317,7 +373,7 @@ let world, env;
   const eUnk = await makeEnv(base(), wUnk.handler);
   await eUnk.mod.updateCitations(); await settle(eUnk);
   check('unknown page cools GS ~30m without escalating blockStreak',
-    cc(eUnk).blockStreak.gs === 0 && cc(eUnk).blocked.gs - Date.now() > 25 * 60 * 1000 && wUnk.log.gsPages.length === 1);
+    cc(eUnk).blockStreak.gs === 0 && cc(eUnk).blocked.gs - Date.now() > 25 * 60 * 1000 && (wUnk.log.gsPages.length + wUnk.log.gsDetails.length === 1));
 
   const wRep = makeWorld({
     gsMode: 'repeat',

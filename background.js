@@ -1217,7 +1217,7 @@ function ccConfigured(settings) {
 function ccKey(settings) { return `${settings.scholarId}|${settings.semanticScholarId}`; }
 function ccSleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 function ccJitter(range) { return range[0] + Math.floor(Math.random() * (range[1] - range[0])); }
-function ccFailKey(job) { return `${job.pk}|${job.src}`; }
+function ccFailKey(job) { return `${job.pk}|${job.src}${job.mode === 'detail' ? '|detail' : ''}`; }
 
 // Planning and ticking both read-modify-write the same stored state, so they
 // must not interleave.
@@ -1336,6 +1336,22 @@ async function ccFetchGsPage(citesId, start, opts) {
   return parsed;
 }
 
+async function ccFetchGsDetail(gsId, rawUrl) {
+  const url = CrossCheck.buildGsDetailUrl(gsId, rawUrl);
+  let res;
+  try {
+    res = await requestOnce(url, SCHOLAR_FETCH_INIT, 25000);
+  } catch (err) {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) throw err;
+    throw new CcBlocked('gs', `Scholar 论文详情页无法读取，可能被重定向到人机验证页（${err.message}）`);
+  }
+  if (res.status === 429 || res.status === 503) throw new CcBlocked('gs', `Google Scholar 限流（HTTP ${res.status}）`);
+  const parsed = CrossCheck.parseCitationDetail(res.body);
+  if (parsed.kind === 'blocked') throw new CcBlocked('gs', 'Google Scholar 要求人机验证');
+  if (!res.ok) throw new Error(`Google Scholar 论文详情页 HTTP ${res.status}`);
+  return parsed;
+}
+
 // --- combined source fetch (called by updateCitations) ---
 function fetchCombined(settings, opts) {
   return ccExclusive(async () => {
@@ -1406,7 +1422,7 @@ function fetchCombined(settings, opts) {
       throw new Error(st.lastError || '无法同时读取两个引用来源');
     }
 
-    const pairs = CrossCheck.pairPapers(gsPapers, s2Papers);
+    const pairs = CrossCheck.pairPapers(gsPapers, s2Papers, st.gsAliases);
     CrossCheck.reconcile(st, CrossCheck.buildTargets(pairs, st.targets), now);
     st.lastError = warnings.join('；');
     st.status = ccFinalStatus(st);
@@ -1473,13 +1489,25 @@ async function syncCombinedProjection(settings, st) {
     patch.baselineAt = now;
     patch.baselineKey = trackingKey;
   } else if (prev.baselineKey === trackingKey && prev.baselinePapers) {
-    // Initial calibration guard: when a paper moves from its initial max(GS, S2)
-    // lower bound to its first deduplicated union, lift its unverified baseline
-    // by the discovered historical overlap so old S2-only citations are not
-    // misreported as brand-new citations in the current period.
+    // Initial calibration & automatic merged-version guard:
+    //   1. If an S2-only paper was automatically folded into a merged GS paper
+    //      via view_citation aliases, remove its old separate baseline entry so
+    //      it does not show up as a spurious negative drop.
+    //   2. When a paper moves from its initial max(GS, S2) lower bound to its
+    //      first deduplicated union, lift its unverified baseline by the
+    //      discovered historical overlap.
     const nextBaseline = { ...prev.baselinePapers };
     let baselineChanged = false;
     for (const [pk, cur] of Object.entries(snap.papers)) {
+      if (Array.isArray(cur.mergedS2Ids) && cur.mergedS2Ids.length > 1) {
+        for (const sid of cur.mergedS2Ids) {
+          const oldKey = 's:' + sid;
+          if (oldKey !== pk && nextBaseline[oldKey]) {
+            delete nextBaseline[oldKey];
+            baselineChanged = true;
+          }
+        }
+      }
       const base = nextBaseline[pk];
       if (base && !base.verified && cur.calibrated) {
         const maxUpstream = Math.max(cur.gsCitations || 0, cur.s2Citations || 0);
@@ -1547,8 +1575,19 @@ async function ccScheduleNext(st) {
 // --- doing the work ---
 async function ccRunS2Job(st, job) {
   try {
-    const items = await ccFetchS2Citations(st.targets[job.pk].s2.id);
-    CrossCheck.applyList(st, job.pk, 's2', items, job.count, Date.now());
+    const s2Side = st.targets[job.pk] && st.targets[job.pk].s2;
+    if (!s2Side) return false;
+    const sources = Array.isArray(s2Side.items) && s2Side.items.length
+      ? s2Side.items
+      : [{ id: s2Side.id, count: s2Side.count }];
+    const items = [];
+    for (const srcItem of sources) {
+      if (!srcItem || !srcItem.id || !(srcItem.count > 0)) continue;
+      const part = await ccFetchS2Citations(srcItem.id);
+      items.push(...part);
+      if (sources.length > 1) await ccSleep(CC_S2_DELAY_MS);
+    }
+    CrossCheck.applyList(st, job.pk, 's2', items, job.count, Date.now(), { sig: s2Side.sig || '' });
     delete st.failures[ccFailKey(job)];
     st.blockStreak.s2 = 0;
     await ccSave(st);
@@ -1560,6 +1599,41 @@ async function ccRunS2Job(st, job) {
     else ccNoteFailure(st, job, err);
     return false;
   }
+}
+
+// Fetch a GS paper's view_citation detail page to discover merged version
+// titles (e.g. MM-InstructEval + MM-BigBench), cache them permanently in
+// st.gsAliases, and immediately re-pair so duplicate S2 versions fold in.
+async function ccRunGsDetailJob(st, job, budget) {
+  if (budget <= 0) return { budget: 0, progressed: false };
+  if (budget < CC_GS_PAGES_PER_TICK) await ccSleep(ccJitter(CC_GS_PAGE_DELAY_MS));
+  budget--;
+
+  let parsed;
+  try {
+    parsed = await ccFetchGsDetail(job.gsId, job.url);
+  } catch (err) {
+    if (err instanceof CcBlocked) ccApplyBlock(st, 'gs'); else ccNoteFailure(st, job, err);
+    return { budget: 0, progressed: false };
+  }
+  if (parsed.kind === 'unknown') {
+    ccNoteFailure(st, job, new Error('Google Scholar 论文详情页结构无法识别'));
+    ccCooldown(st, 'gs', CC_GS_ODD_PAGE_COOLDOWN_MS);
+    return { budget: 0, progressed: false };
+  }
+
+  const now = Date.now();
+  if (!st.gsAliases || typeof st.gsAliases !== 'object') st.gsAliases = {};
+  st.gsAliases[job.gsId] = { citesId: job.citesId, titles: parsed.titles, at: now };
+  delete st.failures[ccFailKey(job)];
+  st.blockStreak.gs = 0;
+
+  if (st.gsSeen && st.s2Seen) {
+    const pairs = CrossCheck.pairPapers(st.gsSeen, st.s2Seen, st.gsAliases);
+    CrossCheck.reconcile(st, CrossCheck.buildTargets(pairs, st.targets), now);
+  }
+  await ccSave(st);
+  return { budget, progressed: true };
 }
 
 // Where the next page of a Scholar list starts, or null when it has ended.
@@ -1657,6 +1731,7 @@ async function ccRunGsIncrementalJob(st, job, budget) {
 // where it stopped. Returns { budget, progressed }; every failure path returns
 // budget: 0 after setting a block, cooldown or failure count.
 async function ccRunGsJob(st, job, budget) {
+  if (job.mode === 'detail') return ccRunGsDetailJob(st, job, budget);
   if (job.mode === 'incremental') return ccRunGsIncrementalJob(st, job, budget);
 
   const citesId = st.targets[job.pk].gs.citesId;
@@ -1743,19 +1818,35 @@ function ccTick(opts) {
     }
 
     // Phase 2: re-evaluate pending jobs now that S2 lists are fresh, then spend
-    // the small Scholar page budget.
+    // the small Scholar page budget (detail alias checks run first, then
+    // incremental scisbd=1, then full baseline).
     let gsBudget = CC_GS_PAGES_PER_TICK;
     const gsAttempted = new Set();
+    let detailMerged = false;
     while (gsBudget > 0) {
       const now = Date.now();
       const nextGs = CrossCheck.pendingJobs(st, now).find(j =>
-        j.src === 'gs' && !gsAttempted.has(j.pk) && ccJobReadyAt(st, j, force) <= now
+        j.src === 'gs' && !gsAttempted.has(`${j.mode}:${j.pk}`) && ccJobReadyAt(st, j, force) <= now
       );
       if (!nextGs) break;
-      gsAttempted.add(nextGs.pk);
+      gsAttempted.add(`${nextGs.mode}:${nextGs.pk}`);
       const res = await ccRunGsJob(st, nextGs, gsBudget);
       gsBudget = res.budget;
-      if (res.progressed) progressed = true;
+      if (res.progressed) {
+        progressed = true;
+        if (nextGs.mode === 'detail') detailMerged = true;
+      }
+    }
+
+    // If a detail check folded an unmatched S2 version into a GS paper, pull
+    // its free S2 citing list in the same tick while budget remains.
+    if (detailMerged && s2Budget > 0) {
+      for (const job of CrossCheck.pendingJobs(st, Date.now())) {
+        if (job.src !== 's2' || s2Budget <= 0) continue;
+        if (ccJobReadyAt(st, job, force) > Date.now()) continue;
+        s2Budget--;
+        if (await ccRunS2Job(st, job)) progressed = true;
+      }
     }
 
     st.status = ccFinalStatus(st);
@@ -1949,6 +2040,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         await ccExclusive(async () => {
           const st = await ccLoad(settings);
           st.papers = {};
+          st.gsAliases = {};
           st.cursor = null;
           st.blocked = { gs: 0, s2: 0 };
           st.blockStreak = { gs: 0, s2: 0 };

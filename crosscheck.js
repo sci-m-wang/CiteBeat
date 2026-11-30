@@ -95,6 +95,49 @@ var CrossCheck = (function () {
     return `https://scholar.google.com/scholar?oi=bibs&hl=en&cites=${citesId}${tail}`;
   }
 
+  function buildGsDetailUrl(gsId, url) {
+    if (url && /^https:\/\/scholar\.google\.com\/citations\?/i.test(url)) {
+      return /[?&]hl=/.test(url) ? url : `${url}&hl=en`;
+    }
+    return `https://scholar.google.com/citations?view_op=view_citation&hl=en&citation_for_view=${encodeURIComponent(gsId)}`;
+  }
+
+  // Parse a Google Scholar citation detail page (view_op=view_citation) to
+  // extract all titles of versions merged into this entry. Scholar renders each
+  // merged version under "Scholar articles" inside a .gsc_oci_merged_snippet
+  // (or older .gsc_vcd_merged_snippet) whose first inner <div> is its full title.
+  function parseCitationDetail(html) {
+    const h = String(html || '');
+    if (looksBlocked(h)) return { kind: 'blocked', titles: [] };
+    const hasChrome = /id="gsc_(?:oci|vcd)_title"|class="[^"]*\bgsc_(?:oci|vcd)_(?:field|value|merged_snippet|title)\b/i.test(h);
+    if (!hasChrome) return { kind: 'unknown', titles: [] };
+
+    const titles = [];
+    const seen = new Set();
+    const pushTitle = (raw) => {
+      const t = cleanGsTitle(raw);
+      const k = citeKey(t);
+      if (t && k && !seen.has(k)) {
+        seen.add(k);
+        titles.push(t);
+      }
+    };
+
+    const mainM = h.match(/<div\b[^>]*\bid="gsc_(?:oci|vcd)_title"[^>]*>([\s\S]*?)<\/div>/i);
+    if (mainM) pushTitle(mainM[1]);
+
+    const snipRe = /<div\b[^>]*\bclass="[^"]*\bgsc_(?:oci|vcd)_merged_snippet\b[^"]*"[^>]*>/gi;
+    const starts = [];
+    let m;
+    while ((m = snipRe.exec(h)) !== null) starts.push(m.index + m[0].length);
+    for (let i = 0; i < starts.length; i++) {
+      const chunk = h.slice(starts[i], i + 1 < starts.length ? starts[i + 1] : Math.min(h.length, starts[i] + 3000));
+      const firstDiv = chunk.match(/<div\b[^>]*>([\s\S]*?)<\/div>/i);
+      if (firstDiv) pushTitle(firstDiv[1]);
+    }
+    return { kind: 'ok', titles };
+  }
+
   // ---------- Google Scholar "cited by" page ----------
   function cleanGsTitle(inner) {
     let t = String(inner);
@@ -226,44 +269,99 @@ var CrossCheck = (function () {
     return short.length >= PREFIX_MIN && long.startsWith(short);
   }
 
-  function pairPapers(gsPapers, s2Papers) {
+  // Match Google Scholar papers against Semantic Scholar papers. When gsAliases
+  // contains merged version titles fetched from Scholar's view_citation page
+  // (e.g. MM-InstructEval + MM-BigBench), ALL matching S2 versions attach to the
+  // same GS paper so renamed versions are never double-counted.
+  function pairPapers(gsPapers, s2Papers, gsAliases) {
     const g = toArray(gsPapers);
     const s = toArray(s2Papers);
+    const aliases = gsAliases && typeof gsAliases === 'object' ? gsAliases : {};
     const used = new Set();
     const pairs = [];
     for (const gp of g) {
-      const gk = citeKey(gp.title);
-      let hit = null;
+      const candKeys = [];
+      const addKey = (title) => {
+        const k = citeKey(title);
+        if (k && !candKeys.includes(k)) candKeys.push(k);
+      };
+      addKey(gp.title);
+      const aliasEntry = gp.id ? aliases[gp.id] : null;
+      if (aliasEntry && Array.isArray(aliasEntry.titles)) {
+        for (const t of aliasEntry.titles) addKey(t);
+      }
+
+      const hits = [];
       for (const sp of s) {
         if (used.has(sp.id)) continue;
-        if (sameTitle(gk, citeKey(sp.title))) { hit = sp; break; }
+        const sk = citeKey(sp.title);
+        if (candKeys.some(ck => sameTitle(ck, sk))) {
+          used.add(sp.id);
+          hits.push(sp);
+        }
       }
-      if (hit) used.add(hit.id);
-      pairs.push({ title: gp.title, gs: gp, s2: hit });
+      pairs.push({ title: gp.title, gs: gp, s2: hits[0] || null, s2List: hits });
     }
     for (const sp of s) {
-      if (!used.has(sp.id)) pairs.push({ title: sp.title, gs: null, s2: sp });
+      if (!used.has(sp.id)) pairs.push({ title: sp.title, gs: null, s2: sp, s2List: [sp] });
     }
     return pairs;
   }
 
   // Keys must survive the pairing changing between runs (a paper that used to
-  // exist on only one side gains a match), otherwise its fetched list is lost.
+  // exist on only one side gains a match, or a second merged S2 version folds
+  // into an existing GS paper), otherwise its fetched GS list would be lost.
   function buildTargets(pairs, prevTargets) {
     const byS2 = {};
     const byGs = {};
     for (const [pk, t] of Object.entries(prevTargets || {})) {
-      if (t && t.s2) byS2[t.s2.id] = pk;
       if (t && t.gs) byGs[t.gs.id] = pk;
+      if (t && t.s2) {
+        if (t.s2.id) byS2[t.s2.id] = pk;
+        if (Array.isArray(t.s2.items)) {
+          for (const it of t.s2.items) if (it && it.id) byS2[it.id] = pk;
+        }
+      }
     }
     const out = {};
     for (const p of pairs) {
-      let pk = (p.s2 && byS2[p.s2.id]) || (p.gs && byGs[p.gs.id]) || '';
-      if (!pk || out[pk]) pk = p.s2 ? 's:' + p.s2.id : 'g:' + p.gs.id;
+      const s2List = Array.isArray(p.s2List) && p.s2List.length
+        ? p.s2List
+        : (p.s2 ? [p.s2] : []);
+      // Prefer the existing GS key first so folding another S2 version into a
+      // GS paper never discards its already-fetched GS citing list.
+      let pk = (p.gs && byGs[p.gs.id]) || '';
+      if (!pk) {
+        for (const sp of s2List) {
+          if (sp && byS2[sp.id]) { pk = byS2[sp.id]; break; }
+        }
+      }
+      if (!pk || out[pk]) pk = s2List[0] ? 's:' + s2List[0].id : 'g:' + p.gs.id;
+
+      let s2Target = null;
+      if (s2List.length > 0) {
+        const items = s2List.map(sp => ({
+          id: sp.id,
+          title: sp.title || '',
+          count: sp.citations || 0,
+          url: sp.url || ''
+        }));
+        const totalCount = items.reduce((acc, x) => acc + x.count, 0);
+        const maxItemCount = items.reduce((m, x) => Math.max(m, x.count), 0);
+        const sig = items.map(x => `${x.id}:${x.count}`).sort().join('|');
+        s2Target = {
+          id: items[0].id,
+          count: totalCount,
+          maxItemCount,
+          url: items[0].url,
+          items,
+          sig
+        };
+      }
       out[pk] = {
         title: p.title,
         gs: p.gs ? { id: p.gs.id, citesId: p.gs.citesId || '', count: p.gs.citations || 0, url: p.gs.url || '' } : null,
-        s2: p.s2 ? { id: p.s2.id, count: p.s2.citations || 0, url: p.s2.url || '' } : null
+        s2: s2Target
       };
     }
     return out;
@@ -276,6 +374,7 @@ var CrossCheck = (function () {
       key: key || '',
       targets: {},
       papers: {},
+      gsAliases: {},
       cursor: null,
       blocked: { gs: 0, s2: 0 },
       blockStreak: { gs: 0, s2: 0 },
@@ -314,6 +413,7 @@ var CrossCheck = (function () {
       version: STATE_VERSION,
       targets: isObj(raw.targets) ? raw.targets : {},
       papers,
+      gsAliases: isObj(raw.gsAliases) ? raw.gsAliases : {},
       blocked: { ...base.blocked, ...(isObj(raw.blocked) ? raw.blocked : {}) },
       blockStreak: { ...base.blockStreak, ...(isObj(raw.blockStreak) ? raw.blockStreak : {}) },
       failures: isObj(raw.failures) ? raw.failures : {},
@@ -370,6 +470,8 @@ var CrossCheck = (function () {
     if (src === 'gs') {
       const prevFull = e.gs && e.gs.fullAt ? e.gs.fullAt : 0;
       meta.fullAt = opts && opts.full === false ? prevFull : ts;
+    } else if (src === 's2' && opts && opts.sig) {
+      meta.sig = opts.sig;
     }
     e[src] = meta;
   }
@@ -474,7 +576,54 @@ var CrossCheck = (function () {
 
   function isS2Fresh(side, have) {
     if (!side || (side.count || 0) === 0) return true;
-    return !!have && have.count === side.count && have.at > 0;
+    if (!have || !(have.at > 0)) return false;
+    if (side.items && side.items.length > 1) {
+      return have.sig === side.sig;
+    }
+    return have.count === side.count && (!have.sig || !side.sig || have.sig === side.sig);
+  }
+
+  function s2LowerBound(side) {
+    if (!side) return 0;
+    if (side.items && side.items.length > 1 && Number.isFinite(side.maxItemCount)) {
+      return side.maxItemCount;
+    }
+    return side.count || 0;
+  }
+
+  // Decide whether any Google Scholar merged-version detail page
+  // (view_op=view_citation) needs to be fetched to resolve renamed versions
+  // (e.g. MM-InstructEval + MM-BigBench). Only runs when there is at least one
+  // unmatched S2 paper with citations > 0, and only for GS entries whose
+  // comma-separated citesId (or truncated title) indicates merged versions.
+  function pendingDetailJobs(state) {
+    const hasUnmatchedS2 = Object.values(state.targets || {}).some(t =>
+      t && !t.gs && t.s2 && (t.s2.count || 0) > 0
+    );
+    if (!hasUnmatchedS2) return [];
+    const aliases = state.gsAliases || {};
+    const jobs = [];
+    for (const [pk, t] of Object.entries(state.targets || {})) {
+      if (!t || !t.gs || !t.gs.id) continue;
+      const citesId = String(t.gs.citesId || '');
+      const maybeMerged = citesId.includes(',') || /(?:…|\.\.\.)\s*$/.test(t.title || '');
+      if (!maybeMerged) continue;
+      const cached = aliases[t.gs.id];
+      if (cached && cached.citesId === citesId && cached.at > 0) continue;
+      jobs.push({
+        pk,
+        src: 'gs',
+        mode: 'detail',
+        gsId: t.gs.id,
+        citesId,
+        url: t.gs.url || '',
+        count: t.gs.count || 0,
+        delta: 0,
+        readyAt: 0
+      });
+    }
+    jobs.sort((a, b) => b.count - a.count); // check high-citation merged papers first
+    return jobs;
   }
 
   // Decide what (if anything) needs to be fetched from Google Scholar for one
@@ -519,9 +668,11 @@ var CrossCheck = (function () {
     return { state: 'tolerated_drop', delta, readyAt: 0 };
   }
 
+  const GS_MODE_ORDER = { detail: 0, incremental: 1, full: 2 };
+
   function pendingJobs(state, now) {
     const ts = now || Date.now();
-    const jobs = [];
+    const jobs = pendingDetailJobs(state);
     for (const [pk, t] of Object.entries(state.targets)) {
       if (!needsDedup(t)) continue;
       const e = state.papers[pk] || {};
@@ -549,7 +700,10 @@ var CrossCheck = (function () {
     }
     jobs.sort((a, b) => {
       if (a.src !== b.src) return a.src === 's2' ? -1 : 1;
-      if (a.mode !== b.mode) return a.mode === 'incremental' ? -1 : 1;
+      const oa = GS_MODE_ORDER[a.mode] ?? 9;
+      const ob = GS_MODE_ORDER[b.mode] ?? 9;
+      if (oa !== ob) return oa - ob;
+      if (a.mode === 'detail') return b.count - a.count;
       return a.count - b.count;   // small lists first so progress shows early
     });
     return jobs;
@@ -584,14 +738,16 @@ var CrossCheck = (function () {
       all.totalS2Count += s;
 
       const dedup = needsDedup(t);
+      const sBound = s2LowerBound(t.s2);
+      const mergedS2Count = t.s2 && Array.isArray(t.s2.items) ? t.s2.items.length : (t.s2 ? 1 : 0);
       let union, both, gsOnly, s2Only, gsList, s2List, fresh, calibrated, gsState;
 
       if (!dedup) {
         singleSourcePapers++;
-        union = g + s;
+        union = g + sBound;
         both = 0;
         gsOnly = g;
-        s2Only = s;
+        s2Only = sBound;
         gsList = null;
         s2List = null;
         fresh = true;
@@ -607,7 +763,7 @@ var CrossCheck = (function () {
         if (gsState === 'deferred_exact') deferredPapers++;
         if (gsState === 'incremental' && gsPlan.readyAt > ts) coolingPapers++;
 
-        union = Math.max(g, s, c.listUnion);
+        union = Math.max(g, sBound, c.listUnion);
         both = c.both;
         s2Only = c.s2Only;
         gsOnly = gsState === 'deferred_exact' ? Math.max(c.gsOnly, union - c.both) : c.gsOnly;
@@ -624,7 +780,8 @@ var CrossCheck = (function () {
         title: t.title,
         url: (t.gs && t.gs.url) || (t.s2 && t.s2.url) || '',
         gsCount: t.gs ? g : null,
-        s2Count: t.s2 ? s : null,
+        s2Count: t.s2 ? (mergedS2Count > 1 && s2List != null ? s2List : s) : null,
+        mergedS2Count,
         gsList,
         s2List,
         both, gsOnly, s2Only, union,
@@ -650,6 +807,7 @@ var CrossCheck = (function () {
     }
 
     rows.sort((a, b) => b.union - a.union || (b.gsCount || 0) - (a.gsCount || 0));
+    const detailCount = pendingDetailJobs(state).length;
     const jobs = pendingJobs(state, ts);
     const pending = jobs.length;
     const missing = missingLinks(state);
@@ -672,7 +830,8 @@ var CrossCheck = (function () {
       singleSourcePapers,
       deferredPapers,
       coolingPapers,
-      calibrated: state.plannedAt > 0 && missing === 0 && calibratedCount === rows.length,
+      detailJobs: detailCount,
+      calibrated: state.plannedAt > 0 && missing === 0 && detailCount === 0 && calibratedCount === rows.length,
       pendingJobs: pending,
       missingLinks: missing,
       complete: state.plannedAt > 0 && pending === 0 && missing === 0,
@@ -694,12 +853,16 @@ var CrossCheck = (function () {
       const g = t.gs ? (t.gs.count || 0) : 0;
       const s = t.s2 ? (t.s2.count || 0) : 0;
       const dedup = needsDedup(t);
+      const sBound = s2LowerBound(t.s2);
+      const mergedS2Ids = t.s2 && Array.isArray(t.s2.items)
+        ? t.s2.items.map(it => it.id).filter(Boolean)
+        : (t.s2 && t.s2.id ? [t.s2.id] : []);
       let citations, both, gsOnly, s2Only, verified, calibrated;
       if (!dedup) {
-        citations = g + s;
+        citations = g + sBound;
         both = 0;
         gsOnly = g;
-        s2Only = s;
+        s2Only = sBound;
         verified = true;
         calibrated = true;
       } else {
@@ -707,7 +870,7 @@ var CrossCheck = (function () {
         const gsPlan = planGsSide(t, e, ts);
         const s2Ok = isS2Fresh(t.s2, e && e.s2);
         const gsOk = gsPlan.state === 'fresh' || gsPlan.state === 'deferred_exact' || gsPlan.state === 'tolerated_drop';
-        citations = Math.max(g, s, c.listUnion);
+        citations = Math.max(g, sBound, c.listUnion);
         both = c.both;
         s2Only = c.s2Only;
         gsOnly = gsPlan.state === 'deferred_exact' ? Math.max(c.gsOnly, citations - c.both) : c.gsOnly;
@@ -721,7 +884,8 @@ var CrossCheck = (function () {
         citations,
         url: (t.gs && t.gs.url) || (t.s2 && t.s2.url) || '',
         gsCitations: t.gs ? g : null,
-        s2Citations: t.s2 ? s : null,
+        s2Citations: t.s2 ? sBound : null,
+        mergedS2Ids,
         both,
         gsOnly,
         s2Only,
@@ -792,11 +956,11 @@ var CrossCheck = (function () {
   }
 
   return {
-    citeKey, decodeEntities, cleanGsTitle, buildGsPageUrl,
+    citeKey, decodeEntities, cleanGsTitle, buildGsPageUrl, buildGsDetailUrl, parseCitationDetail,
     classifyCitesPage, parseCitesPage, parseS2Citations,
     pairPapers, buildTargets, needsDedup, countCites,
     newState, normalizeState, applyList, mergeIncremental, stepGsIncremental,
-    reconcile, planGsSide, pendingJobs, summarize, buildCombinedSnapshot, describeStatus,
+    reconcile, planGsSide, pendingDetailJobs, pendingJobs, summarize, buildCombinedSnapshot, describeStatus,
     GS_RESULT_CAP, GS_INC_MAX_DELTA, GS_INC_COOLDOWN_MS, GS_INC_STOP_KNOWN, GS_INC_MAX_PAGES,
     GS_SMALL_PAPER_MAX, GS_DROP_MIN, GS_DROP_RATIO, SOURCES
   };

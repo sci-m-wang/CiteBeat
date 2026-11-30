@@ -286,7 +286,8 @@ function renderCombinedBar(settings, stored) {
     li.className = 'item';
     const t = document.createElement('span');
     t.className = 't';
-    t.textContent = r.title + (r.verified ? '' : '  · 待校准');
+    const mergeTag = r.mergedS2Count > 1 ? `  · 含 ${r.mergedS2Count} 个 S2 版本` : '';
+    t.textContent = r.title + mergeTag + (r.verified ? '' : '  · 待校准');
     const d = document.createElement('div');
     d.className = 'd';
     d.textContent = String(r.union);

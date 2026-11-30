@@ -47,7 +47,7 @@ _Last updated: 2026-11-30_
 
 本扩展默认仅会向以下两个域名发起网络请求，且仅为获取用户本人选择跟踪的公开学术页面：
 
-- `https://scholar.google.com/` — 读取用户公开的 Google Scholar 个人主页 HTML；若用户选择了“CiteBeat 综合”数据来源，还会读取双源共有论文的“被引用”列表页（`/scholar?cites=…` 及按日期排序的增量页 `scisbd=1`），同样只限于用户自己的论文。请求会携带浏览器里本来就有的 `scholar.google.com` cookie，与用户自己打开该页面时完全相同；否则 Scholar 会把扩展当作匿名机器人而要求人机验证。扩展代码读取不到这些 cookie，也不会存储、记录或转发它们
+- `https://scholar.google.com/` — 读取用户公开的 Google Scholar 个人主页 HTML；若用户选择了“CiteBeat 综合”数据来源，还会读取双源共有论文的“被引用”列表页（`/scholar?cites=…` 及按日期排序的增量页 `scisbd=1`），并在存在未配对的 Semantic Scholar 论文时，按需读取已合并多版本条目的论文详情页（`/citations?view_op=view_citation…`）以自动识别改名版本，同样只限于用户自己的论文。请求会携带浏览器里本来就有的 `scholar.google.com` cookie，与用户自己打开该页面时完全相同；否则 Scholar 会把扩展当作匿名机器人而要求人机验证。扩展代码读取不到这些 cookie，也不会存储、记录或转发它们
 - `https://api.semanticscholar.org/` — 调用官方 Semantic Scholar Graph API，选择“CiteBeat 综合”后还会读取双源共有论文的施引文献列表（请求不携带 cookie）
 
 此外，**仅当用户主动启用上报功能并授权后**，扩展才会向用户自己配置的目标发起请求 —— 自定义节点模式是用户填写的那一个域名，GitHub Pages 模式是 `https://api.github.com`。这类上报请求**不携带任何 cookie**。扩展声明的 `optional_host_permissions` 为通配形式，是因为无法预知用户会使用哪个自建域名；实际授权范围始终由用户在浏览器授权弹窗中逐个确认。

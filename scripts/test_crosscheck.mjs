@@ -364,5 +364,52 @@ const gsPage = (blocks, { total = '626', nextStarts = [] } = {}) =>
   check('blocked is warn and mentions scholar.google.com', bd.level === 'warn' && /scholar\.google\.com/.test(bd.text), bd.text);
 }
 
+// ---- 12b. Automatic GS merged-version detection (MM-InstructEval + MM-BigBench) ----
+{
+  say('[12b] view_citation merged-version parsing and multi-S2 pairing');
+  const detailHtml = `<html><body>
+    <div id="gsc_oci_title"><a class="gsc_oci_title_link" href="https://arxiv.org/abs/1">MM-InstructEval: Zero-Shot Evaluation</a></div>
+    <div class="gs_scl"><div class="gsc_oci_field">Scholar articles</div><div class="gsc_oci_value">
+      <div class="gsc_oci_merged_snippet"><div><a href="/scholar?cluster=11">MM-InstructEval: Zero-Shot Evaluation of Multimodal LLMs</a></div><div>Authors - 2025</div></div>
+      <div class="gsc_oci_merged_snippet"><div><a href="/scholar?cluster=12">MM-BigBench: Evaluating Multimodal Models Comprehensively</a></div><div>Authors - 2024</div></div>
+    </div></div>
+  </body></html>`;
+  const parsed = CC.parseCitationDetail(detailHtml);
+  check('parseCitationDetail extracts both merged titles',
+    parsed.kind === 'ok'
+    && parsed.titles.some(t => /MM-InstructEval/.test(t))
+    && parsed.titles.some(t => /MM-BigBench/.test(t)),
+    JSON.stringify(parsed));
+  check('blocked detail page classified as blocked', CC.parseCitationDetail('<div id="gs_captcha_c"></div>').kind === 'blocked');
+  check('unknown detail page classified as unknown', CC.parseCitationDetail('<html><body>hello</body></html>').kind === 'unknown');
+
+  const gs = [{ id: 'U:mm', title: 'MM-InstructEval: Zero-Shot Evaluation', citations: 72, citesId: '8563194653570106404,15914121643855921204', url: 'https://scholar.google.com/citations?view_op=view_citation&citation_for_view=U:mm' }];
+  const s2 = [
+    { id: 's_inst', title: 'MM-InstructEval: Zero-Shot Evaluation of Multimodal LLMs', citations: 40 },
+    { id: 's_big', title: 'MM-BigBench: Evaluating Multimodal Models Comprehensively', citations: 30 }
+  ];
+
+  // Before detail aliases: MM-BigBench is unmatched S2 -> pendingDetailJobs queues U:mm!
+  const stBefore = CC.newState('k');
+  CC.reconcile(stBefore, CC.buildTargets(CC.pairPapers(gs, s2), {}), 1);
+  const dJobs = CC.pendingDetailJobs(stBefore);
+  check('unmatched S2 + comma citesId schedules 1 detail job', dJobs.length === 1 && dJobs[0].gsId === 'U:mm' && dJobs[0].mode === 'detail', JSON.stringify(dJobs));
+
+  // After detail aliases: BOTH S2 papers fold into the SINGLE GS entry!
+  const gsAliases = { 'U:mm': { citesId: gs[0].citesId, titles: parsed.titles, at: 2 } };
+  const mergedPairs = CC.pairPapers(gs, s2, gsAliases);
+  check('both S2 versions fold into 1 single pair', mergedPairs.length === 1 && mergedPairs[0].s2List.length === 2, JSON.stringify(mergedPairs));
+  const mergedTargets = CC.buildTargets(mergedPairs, stBefore.targets);
+  const pk = Object.keys(mergedTargets)[0];
+  check('merged target preserves existing GS key and tracks both S2 ids',
+    Object.keys(mergedTargets).length === 1 && pk === Object.keys(stBefore.targets).find(k => stBefore.targets[k].gs) && mergedTargets[pk].s2.items.length === 2,
+    JSON.stringify(mergedTargets));
+  stBefore.gsAliases = gsAliases;
+  CC.reconcile(stBefore, mergedTargets, 2);
+  check('once merged, no unmatched S2 remains -> 0 detail jobs', CC.pendingDetailJobs(stBefore).length === 0);
+  check('merged lower bound uses max(GS=72, maxItem=40)=72 instead of double-counting 72+30=102',
+    CC.summarize(stBefore, 2).union === 72, JSON.stringify(CC.summarize(stBefore, 2)));
+}
+
 say(`\n${passed} passed, ${failed} failed`);
 if (failed) { say('Failed:\n  - ' + failures.join('\n  - ')); process.exit(1); }
