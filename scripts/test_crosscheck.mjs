@@ -380,6 +380,15 @@ const gsPage = (blocks, { total = '626', nextStarts = [] } = {}) =>
     && parsed.titles.some(t => /MM-InstructEval/.test(t))
     && parsed.titles.some(t => /MM-BigBench/.test(t)),
     JSON.stringify(parsed));
+  const fallbackHtml = `<html><body><div id="gsc_oci_title">MM-InstructEval</div>
+    <a href="/scholar?oi=bibs&amp;cluster=15914121643855921204&amp;btnI=1&amp;hl=en">MM-BigBench: Evaluating Multimodal Models</a>
+    <a href="/scholar?cluster=15914121643855921204&amp;hl=en">All 4 versions</a></body></html>`;
+  const parsedFallback = CC.parseCitationDetail(fallbackHtml);
+  check('cluster= fallback extracts renamed version title while skipping "All 4 versions"',
+    parsedFallback.kind === 'ok'
+    && parsedFallback.titles.some(t => /MM-BigBench/.test(t))
+    && !parsedFallback.titles.some(t => /All 4 versions/i.test(t)),
+    JSON.stringify(parsedFallback));
   check('blocked detail page classified as blocked', CC.parseCitationDetail('<div id="gs_captcha_c"></div>').kind === 'blocked');
   check('unknown detail page classified as unknown', CC.parseCitationDetail('<html><body>hello</body></html>').kind === 'unknown');
 

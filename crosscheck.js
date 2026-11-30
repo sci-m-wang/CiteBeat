@@ -109,7 +109,7 @@ var CrossCheck = (function () {
   function parseCitationDetail(html) {
     const h = String(html || '');
     if (looksBlocked(h)) return { kind: 'blocked', titles: [] };
-    const hasChrome = /id="gsc_(?:oci|vcd)_title"|class="[^"]*\bgsc_(?:oci|vcd)_(?:field|value|merged_snippet|title)\b/i.test(h);
+    const hasChrome = /id=["']gsc_(?:oci|vcd)_title["']|class=["'][^"']*\bgsc_(?:oci|vcd)_(?:field|value|merged_snippet|title)\b/i.test(h);
     if (!hasChrome) return { kind: 'unknown', titles: [] };
 
     const titles = [];
@@ -123,17 +123,34 @@ var CrossCheck = (function () {
       }
     };
 
-    const mainM = h.match(/<div\b[^>]*\bid="gsc_(?:oci|vcd)_title"[^>]*>([\s\S]*?)<\/div>/i);
+    const mainM = h.match(/<div\b[^>]*\bid=["']gsc_(?:oci|vcd)_title["'][^>]*>([\s\S]*?)<\/div>/i);
     if (mainM) pushTitle(mainM[1]);
 
-    const snipRe = /<div\b[^>]*\bclass="[^"]*\bgsc_(?:oci|vcd)_merged_snippet\b[^"]*"[^>]*>/gi;
+    const snipRe = /<div\b[^>]*\bclass=["'][^"']*\bgsc_(?:oci|vcd)_merged_snippet\b[^"']*["'][^>]*>/gi;
     const starts = [];
     let m;
     while ((m = snipRe.exec(h)) !== null) starts.push(m.index + m[0].length);
     for (let i = 0; i < starts.length; i++) {
       const chunk = h.slice(starts[i], i + 1 < starts.length ? starts[i + 1] : Math.min(h.length, starts[i] + 3000));
       const firstDiv = chunk.match(/<div\b[^>]*>([\s\S]*?)<\/div>/i);
-      if (firstDiv) pushTitle(firstDiv[1]);
+      const beforeDiv = firstDiv ? chunk.slice(0, firstDiv.index) : chunk;
+      const directLink = beforeDiv.match(/<a\b[^>]*>([\s\S]*?)<\/a>/i);
+      if (directLink) {
+        pushTitle(directLink[1]);
+      } else if (firstDiv) {
+        const innerLink = firstDiv[1].match(/<a\b[^>]*>([\s\S]*?)<\/a>/i);
+        pushTitle(innerLink ? innerLink[1] : firstDiv[1]);
+      }
+    }
+
+    // Fallback: also capture merged-version title links carrying cluster= in
+    // case Scholar omits or renames .gsc_oci_merged_snippet (skipping chrome
+    // links such as "All N versions", "Cited by N", "Related articles").
+    const clusterRe = /<a\b[^>]*\bhref=["'][^"']*[?&;](?:amp;)?cluster=\d+[^"']*["'][^>]*>([\s\S]*?)<\/a>/gi;
+    const uiLinkRe = /^(?:all\s+\d+\s+versions?|所有\s*\d+\s*个版本|cited\s+by\b|被引用次数|related\s+articles?|相关文章)/i;
+    while ((m = clusterRe.exec(h)) !== null) {
+      const cleaned = cleanGsTitle(m[1]);
+      if (cleaned && !uiLinkRe.test(cleaned)) pushTitle(cleaned);
     }
     return { kind: 'ok', titles };
   }
@@ -938,8 +955,12 @@ var CrossCheck = (function () {
         const when = nextAt ? `约 ${clock(nextAt)} ` : '稍后';
         return { level: 'info', text: `${s.coolingPapers || jobs.length} 篇论文的引用增量将在${when}合并核对（按时间倒序仅翻首页，可随时点“立即核对增量”）` };
       }
-      case 'running':
-        return { level: 'info', text: `后台校准中：${progress}${s.singleSourcePapers ? `（已自动跳过 ${s.singleSourcePapers} 篇单源论文）` : ''}。每次只翻少量页，可放心关闭窗口` };
+      case 'running': {
+        const extras = [];
+        if (s.detailJobs > 0) extras.push(`${s.detailJobs} 篇多版本合并待核对`);
+        if (s.singleSourcePapers) extras.push(`已跳过 ${s.singleSourcePapers} 篇单源论文`);
+        return { level: 'info', text: `后台校准中：${progress}${extras.length ? `（${extras.join('，')}）` : ''}。每次只翻少量页，可放心关闭窗口` };
+      }
       default:
         if (s.papers === 0) return { level: 'info', text: '暂时没有可合并的论文' };
         if (s.complete) {

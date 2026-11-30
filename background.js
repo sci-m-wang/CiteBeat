@@ -721,6 +721,9 @@ async function updateCitations(opts = {}) {
         patch.baselineAt = now;
         patch.baselineKey = trackingKey;
         patch.lastBaselineReset = { ts: now, reason: automaticReason };
+      } else if (settings.source === 'combined' && prev.baselinePapers) {
+        const pruned = pruneAbsorbedBaseline(prev.baselinePapers, result.papers);
+        if (pruned) patch.baselinePapers = pruned;
       }
     } else {
       console.warn('[citations] fetch returned 0 papers; keeping previous currentPapers/baseline');
@@ -1446,6 +1449,25 @@ function fetchCombined(settings, opts) {
   });
 }
 
+// Remove stale standalone S2-only baseline entries once those S2 versions have
+// been absorbed into a multi-version GS paper (either via exact title match or
+// view_citation merged-version aliases), preventing spurious "removed" drops.
+function pruneAbsorbedBaseline(baselinePapers, currentPapers) {
+  if (!baselinePapers || !currentPapers) return null;
+  let next = null;
+  for (const [pk, cur] of Object.entries(currentPapers)) {
+    const ids = Array.isArray(cur && cur.mergedS2Ids) ? cur.mergedS2Ids : [];
+    for (const sid of ids) {
+      const oldKey = 's:' + sid;
+      if (oldKey !== pk && (next ? next[oldKey] : baselinePapers[oldKey])) {
+        if (!next) next = { ...baselinePapers };
+        delete next[oldKey];
+      }
+    }
+  }
+  return next;
+}
+
 // Project updated combined counts into top-level CiteBeat storage after a
 // background batch finishes calibrating or incrementally verifying papers.
 async function syncCombinedProjection(settings, st) {
@@ -1490,24 +1512,15 @@ async function syncCombinedProjection(settings, st) {
     patch.baselineKey = trackingKey;
   } else if (prev.baselineKey === trackingKey && prev.baselinePapers) {
     // Initial calibration & automatic merged-version guard:
-    //   1. If an S2-only paper was automatically folded into a merged GS paper
-    //      via view_citation aliases, remove its old separate baseline entry so
-    //      it does not show up as a spurious negative drop.
+    //   1. Remove any absorbed S2-only baseline entry (whether 1 or N S2
+    //      versions folded into a GS paper) so no fake negative drop appears.
     //   2. When a paper moves from its initial max(GS, S2) lower bound to its
     //      first deduplicated union, lift its unverified baseline by the
     //      discovered historical overlap.
-    const nextBaseline = { ...prev.baselinePapers };
-    let baselineChanged = false;
+    const pruned = pruneAbsorbedBaseline(prev.baselinePapers, snap.papers);
+    const nextBaseline = pruned || { ...prev.baselinePapers };
+    let baselineChanged = !!pruned;
     for (const [pk, cur] of Object.entries(snap.papers)) {
-      if (Array.isArray(cur.mergedS2Ids) && cur.mergedS2Ids.length > 1) {
-        for (const sid of cur.mergedS2Ids) {
-          const oldKey = 's:' + sid;
-          if (oldKey !== pk && nextBaseline[oldKey]) {
-            delete nextBaseline[oldKey];
-            baselineChanged = true;
-          }
-        }
-      }
       const base = nextBaseline[pk];
       if (base && !base.verified && cur.calibrated) {
         const maxUpstream = Math.max(cur.gsCitations || 0, cur.s2Citations || 0);

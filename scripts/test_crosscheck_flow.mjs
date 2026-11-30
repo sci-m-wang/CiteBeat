@@ -299,6 +299,35 @@ let world, env;
   await eM.mod.updateCitations();
   await settle(eM);
   check('cached gsAliases costs 0 detail requests on subsequent refreshes', wM.log.gsDetails.length === 0 && wM.log.gsPages.length === 0);
+
+  // Same-title S2 duplicates (like arXiv + EMNLP) folding during updateCitations()
+  // must also prune the absorbed orphan from baselinePapers (no fake -1 drop).
+  const wDup = makeWorld({
+    gsPapers: [{ id: 'de', title: 'Language Models as Continuous Self-Evolving Data Engineers', n: 8, cites: '99' }],
+    s2Papers: [
+      { paperId: 's_arx', title: 'Language Models as Continuous Self-Evolving Data Engineers', citationCount: 7 },
+      { paperId: 's_emnlp', title: 'Language Models as Continuous Self-Evolving Data Engineers', citationCount: 1 }
+    ],
+    gsCites: { '99': { 0: { items: ['W1', 'W2', 'W3', 'W4', 'W5', 'W6', 'W7', 'W8'], next: null } } },
+    s2Cites: { s_arx: ['W1', 'W2', 'W3', 'W4', 'W5', 'W6', 'W7'], s_emnlp: ['W8'] }
+  });
+  const seedDup = {
+    ...base(),
+    citations: '9',
+    currentPapersKey: 'combined:U|123',
+    baselineKey: 'combined:U|123',
+    baselineAt: 100,
+    baselinePapers: {
+      's:s_arx': { id: 's:s_arx', title: 'Language Models as Continuous Self-Evolving Data Engineers', citations: 8, verified: true },
+      's:s_emnlp': { id: 's:s_emnlp', title: 'Language Models as Continuous Self-Evolving Data Engineers', citations: 1, verified: true }
+    }
+  };
+  const eDup = await makeEnv(seedDup, wDup.handler);
+  await eDup.mod.updateCitations();
+  await settle(eDup);
+  check('duplicate same-title S2 entry pruned from baselinePapers during updateCitations (no fake -1 drop)',
+    !eDup.store.baselinePapers['s:s_emnlp'] && Object.keys(eDup.store.baselinePapers).length === 1 && eDup.store.citations === '8',
+    JSON.stringify({ b: eDup.store.baselinePapers, c: eDup.store.citations }));
 }
 
 // ---- 5. Long Scholar list resumes across service-worker restart (capped at 2 pages/tick) ----
