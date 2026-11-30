@@ -461,6 +461,31 @@ let world, env;
     cc(eTo).blockStreak.gs === 0 && cc(eTo).blocked.gs - Date.now() > 25 * 60000 && cc(eTo).blocked.gs - Date.now() < 35 * 60000 && /请求超时/.test(cc(eTo).lastError || ''),
     JSON.stringify({ streak: cc(eTo).blockStreak.gs, waitMin: (cc(eTo).blocked.gs - Date.now()) / 60000, err: cc(eTo).lastError }));
 
+  // Same-origin background tab fetch: opens inactive anchor tab, executes script, always closes tab, records lastBlockedUrl on block.
+  const wTab = makeWorld({
+    gsPapers: [{ id: 'a', title: 'Alpha Paper On Citation Verification', n: 4, cites: '11' }],
+    s2Papers: [{ paperId: 'sa', title: 'Alpha Paper On Citation Verification', citationCount: 2 }],
+    s2Cites: { sa: ['W1', 'W2'] },
+    gsCites: { '11': { 0: { items: ['W1', 'W2', 'W3', 'W4'], next: null } } }
+  });
+  const eTab = await makeEnv(base(), wTab.handler, { sameOriginTab: true });
+  await eTab.mod.updateCitations({ crossCheckForce: true }); await settle(eTab);
+  check('same-origin tab fetch opens inactive anchor tab and closes it cleanly',
+    eTab.tabStats.createdTabs.length === 1
+    && eTab.tabStats.createdTabs[0].active === false
+    && /about\.html$/.test(eTab.tabStats.createdTabs[0].url)
+    && eTab.tabStats.removedTabs.length === 1
+    && cc(eTab).summary.complete === true,
+    JSON.stringify(eTab.tabStats));
+
+  const eTabBlk = await makeEnv(base(), makeWorld({ gsMode: 'captcha' }).handler, { sameOriginTab: true });
+  await eTabBlk.mod.updateCitations({ crossCheckForce: true }); await settle(eTabBlk);
+  check('same-origin tab still closes on captcha and saves lastBlockedUrl',
+    eTabBlk.tabStats.createdTabs.length === eTabBlk.tabStats.removedTabs.length
+    && eTabBlk.tabStats.createdTabs.length > 0
+    && /^https:\/\/scholar\.google\.com\//.test(cc(eTabBlk).lastBlockedUrl || ''),
+    JSON.stringify({ stats: eTabBlk.tabStats, url: cc(eTabBlk).lastBlockedUrl }));
+
   const wS2 = makeWorld({ s2Mode: '429' });
   const eS2 = await makeEnv(base(), wS2.handler);
   await eS2.mod.updateCitations(); await settle(eS2);

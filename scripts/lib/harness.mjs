@@ -116,6 +116,35 @@ export async function makeEnv(initial, fetchHandler, opts = {}) {
     },
     permissions: { contains: async () => !!opts.permit, request: async () => !!opts.permit }
   };
+  if (opts.sameOriginTab) {
+    let nextTabId = 100;
+    const updListeners = [];
+    const createdTabs = [];
+    const removedTabs = [];
+    chromeStub.tabs = {
+      create: async (info) => {
+        const id = nextTabId++;
+        createdTabs.push({ id, ...info });
+        setTimeout(() => { for (const fn of updListeners) fn(id, { status: 'complete' }); }, 0);
+        return { id, status: 'loading' };
+      },
+      get: async (id) => ({ id, status: 'complete' }),
+      remove: async (id) => { removedTabs.push(id); },
+      onUpdated: {
+        addListener: (fn) => updListeners.push(fn),
+        removeListener: (fn) => { const i = updListeners.indexOf(fn); if (i >= 0) updListeners.splice(i, 1); }
+      },
+      onRemoved: { addListener: noop, removeListener: noop }
+    };
+    chromeStub.scripting = {
+      executeScript: async ({ args }) => {
+        const targetUrl = args && args[0];
+        const r = await globalThis.__fetch(targetUrl, { credentials: 'include' });
+        return [{ result: { ok: r.ok, status: r.status, url: targetUrl, body: await r.text() } }];
+      }
+    };
+    chromeStub.__tabStats = { createdTabs, removedTabs };
+  }
 
   globalThis.__chrome = chromeStub;
   // The real service worker has importScripts; a plain module does not.
@@ -145,5 +174,5 @@ export async function makeEnv(initial, fetchHandler, opts = {}) {
     for (const fn of listeners.message) { handled = fn(msg, {}, resolve) || handled; }
     if (!handled) resolve(undefined);
   });
-  return { store, badge, alarms, fetchLog, fetchInits, listeners, mod, send };
+  return { store, badge, alarms, fetchLog, fetchInits, listeners, mod, send, tabStats: chromeStub.__tabStats || null };
 }

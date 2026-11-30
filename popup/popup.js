@@ -253,6 +253,19 @@ function renderCombinedBar(settings, stored) {
   if (showNote) {
     note.textContent = status.text;
     note.className = 'cc-note ' + status.level;
+    if (cc && cc.status && cc.status.state === 'blocked' && cc.blocked && cc.blocked.gs > Date.now()) {
+      const verifyUrl = (cc.lastBlockedUrl && /^https:\/\/scholar\.google\.com\//i.test(cc.lastBlockedUrl))
+        ? cc.lastBlockedUrl
+        : 'https://scholar.google.com/scholar?hl=en&q=scholar';
+      const a = document.createElement('a');
+      a.href = verifyUrl;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.style.marginLeft = '6px';
+      a.style.color = '#1e4fc2';
+      a.textContent = '前往验证 ↗';
+      note.appendChild(a);
+    }
   }
 
   if (!s || s.papers === 0) {

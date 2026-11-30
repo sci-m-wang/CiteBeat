@@ -228,6 +228,7 @@ Semantic Scholar 是官方公开 JSON API，而 Google Scholar 对高频请求�
 |---|---|
 | `alarms` | 创建周期性刷新任务与可选的上报检查 |
 | `storage` | 本地保存作者 ID、引用快照、统计周期起点、历史摘要和备份恢复数据 |
+| `scripting` | 仅用于 `https://scholar.google.com/*` 同源上下文发请求（解决 Chrome MV3 后台 `fetch` 剥离 `SameSite=Lax` 会话 cookie 导致验证状态不共享的问题），扩展不读取任何 cookie |
 | `https://scholar.google.com/*` | 抓取本人公开的 Google Scholar 个人页 |
 | `https://api.semanticscholar.org/*` | 调用 Semantic Scholar 官方 Graph API |
 | `optional_host_permissions` | 仅在启用上报并授权后，向你自填的节点地址发送快照 |

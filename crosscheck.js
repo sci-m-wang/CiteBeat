@@ -412,6 +412,7 @@ var CrossCheck = (function () {
       blockStreak: { gs: 0, s2: 0 },
       failures: {},
       lastError: '',
+      lastBlockedUrl: '',
       lastTickAt: 0,
       status: { state: 'idle', message: '', at: 0 },
       summary: null,

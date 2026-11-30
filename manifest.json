@@ -6,7 +6,8 @@
   "version": "0.3.6",
   "permissions": [
     "alarms",
-    "storage"
+    "storage",
+    "scripting"
   ],
   "host_permissions": [
     "https://scholar.google.com/*",

@@ -68,6 +68,7 @@ _Last updated: 2026-11-30_
 |---|---|
 | `alarms` | 周期性触发刷新任务与可选的上报检查 |
 | `storage` | 在浏览器本地保存用户配置和引用快照 |
+| `scripting` | 仅用于 `https://scholar.google.com/*`：由于 Chrome MV3 后台 Service Worker 跨站 `fetch` 会自动剥离 `SameSite=Lax` 会话 cookie（导致即使你已在浏览器通过验证仍会被 Scholar 拦截），选择“CiteBeat 综合”时会在后台静默打开一个 `scholar.google.com` 静态说明页执行同源请求后立即关闭；扩展代码依旧无法读取、存储或转发任何 cookie |
 | `host_permissions: scholar.google.com` | 抓取用户本人的公开 Google Scholar 个人页 |
 | `host_permissions: api.semanticscholar.org` | 调用官方 Semantic Scholar API |
 | `optional_host_permissions` | 仅在用户启用上报并显式授权后，向用户自填的节点地址或 `api.github.com` 发送快照 |

@@ -196,7 +196,94 @@ const SCHOLAR_FETCH_INIT = {
     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
   }
 };
+const SCHOLAR_ORIGIN_ANCHOR = 'https://scholar.google.com/intl/en/scholar/about.html';
 const PROFILE_FETCH_TIMEOUT_MS = 20000;
+
+function canUseSameOriginTab() {
+  return typeof chrome !== 'undefined'
+    && !!(chrome.tabs && chrome.tabs.create && chrome.tabs.remove && chrome.tabs.onUpdated)
+    && !!(chrome.scripting && chrome.scripting.executeScript);
+}
+
+function waitTabComplete(tabId, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { chrome.tabs.onUpdated.removeListener(onUpdated); } catch (_) {}
+      try { chrome.tabs.onRemoved.removeListener(onRemoved); } catch (_) {}
+      if (err) reject(err); else resolve();
+    };
+    const onUpdated = (id, info) => {
+      if (id === tabId && info && info.status === 'complete') finish();
+    };
+    const onRemoved = (id) => {
+      if (id === tabId) finish(new Error('标签页已关闭'));
+    };
+    const timer = setTimeout(() => finish(new Error(`请求超时（${Math.round(timeoutMs / 1000)}s）`)), timeoutMs);
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    if (chrome.tabs.onRemoved) chrome.tabs.onRemoved.addListener(onRemoved);
+    if (chrome.tabs.get) {
+      chrome.tabs.get(tabId).then(t => {
+        if (t && t.status === 'complete') finish();
+      }).catch(() => {});
+    }
+  });
+}
+
+// Chrome MV3 service workers run on `chrome-extension://`, which is cross-site
+// to scholar.google.com, so Chrome strips SameSite=Lax cookies (including SID,
+// NID, GSP, and GOOGLE_ABUSE_EXEMPTION) even when credentials:'include' is set.
+// Issuing the fetch from a brief inactive same-origin Scholar page lets Chrome
+// attach the browser's normal session cookies without the extension ever reading
+// or touching any cookie.
+async function scholarFetchSameOrigin(targetUrl, timeoutMs = 25000) {
+  if (!canUseSameOriginTab()) {
+    return requestOnce(targetUrl, SCHOLAR_FETCH_INIT, timeoutMs);
+  }
+  let tab = null;
+  try {
+    tab = await chrome.tabs.create({ url: SCHOLAR_ORIGIN_ANCHOR, active: false });
+    if (!tab || tab.id == null) {
+      return requestOnce(targetUrl, SCHOLAR_FETCH_INIT, timeoutMs);
+    }
+    await waitTabComplete(tab.id, Math.min(15000, timeoutMs));
+    const results = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      args: [String(targetUrl), timeoutMs],
+      func: async (u, ms) => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), ms);
+        try {
+          const res = await fetch(u, {
+            credentials: 'include',
+            headers: { 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' },
+            signal: controller.signal
+          });
+          const body = await res.text();
+          return { ok: res.ok, status: res.status, url: res.url || u, body };
+        } catch (err) {
+          if (err && err.name === 'AbortError') {
+            return { error: `请求超时（${Math.round(ms / 1000)}s）`, aborted: true };
+          }
+          return { error: `网络请求失败：${String(err && err.message || err)}` };
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+    });
+    const out = results && results[0] && results[0].result;
+    if (!out) throw new Error('未能从 Scholar 页面上下文获取响应');
+    if (out.error) throw new Error(out.error);
+    return out;
+  } finally {
+    if (tab && tab.id != null) {
+      try { await chrome.tabs.remove(tab.id); } catch (_) {}
+    }
+  }
+}
 
 async function fetchWithTimeout(url, init, timeoutMs = PROFILE_FETCH_TIMEOUT_MS) {
   const controller = new AbortController();
@@ -213,12 +300,37 @@ async function fetchWithTimeout(url, init, timeoutMs = PROFILE_FETCH_TIMEOUT_MS)
   }
 }
 
+async function fetchScholarHtml(url) {
+  let firstErr = null;
+  let firstFallback = null;
+  try {
+    const res = await fetchWithTimeout(url, SCHOLAR_FETCH_INIT);
+    if (res.ok) {
+      const html = await res.text();
+      if (!looksLikeScholarBlock(html)) return { ok: true, status: res.status, html };
+      firstFallback = { ok: true, status: res.status, html };
+    } else if (res.status !== 429 && res.status !== 503) {
+      throw new Error(`Google Scholar HTTP ${res.status}`);
+    } else {
+      firstErr = new Error(`Google Scholar HTTP ${res.status}`);
+    }
+  } catch (err) {
+    if (/Google Scholar HTTP /.test(String(err && err.message || ''))) throw err;
+    firstErr = err;
+  }
+  if (canUseSameOriginTab()) {
+    const tabRes = await scholarFetchSameOrigin(url, PROFILE_FETCH_TIMEOUT_MS);
+    if (!tabRes.ok) throw new Error(`Google Scholar HTTP ${tabRes.status}`);
+    return { ok: true, status: tabRes.status, html: tabRes.body };
+  }
+  if (firstFallback) return firstFallback;
+  throw firstErr || new Error('Google Scholar 请求失败');
+}
+
 async function fetchScholar(userId) {
   // Total citations from the first page; papers paginated via cstart.
   const firstUrl = `https://scholar.google.com/citations?user=${encodeURIComponent(userId)}&hl=en&cstart=0&pagesize=100`;
-  const firstRes = await fetchWithTimeout(firstUrl, SCHOLAR_FETCH_INIT);
-  if (!firstRes.ok) throw new Error(`Google Scholar HTTP ${firstRes.status}`);
-  const firstHtml = await firstRes.text();
+  const { html: firstHtml } = await fetchScholarHtml(firstUrl);
   assertScholarProfile(firstHtml);
 
   // The right-hand stats table lists, in order:
@@ -1215,7 +1327,7 @@ async function ensureEndpointAlarm() {
 // into top-level storage, and schedules gentle background batches via alarms.
 
 class CcBlocked extends Error {
-  constructor(src, message) { super(message); this.src = src; }
+  constructor(src, message, url) { super(message); this.src = src; this.url = url || ''; }
 }
 
 function ccAvailable() { return typeof CrossCheck !== 'undefined'; }
@@ -1273,13 +1385,14 @@ function ccNoteFailure(st, job, err) {
   st.lastError = msg;
 }
 
-function ccApplyBlock(st, src, reason) {
+function ccApplyBlock(st, src, reason, url) {
   st.blockStreak[src] = (st.blockStreak[src] || 0) + 1;
   const ms = src === 'gs'
     ? CC_GS_BACKOFF_HOURS[Math.min(st.blockStreak.gs - 1, CC_GS_BACKOFF_HOURS.length - 1)] * 3600 * 1000
     : CC_S2_BACKOFF_MS;
   st.blocked[src] = Date.now() + ms;
   if (reason) st.lastError = String(reason).slice(0, 200);
+  if (src === 'gs' && url) st.lastBlockedUrl = String(url);
 }
 
 function ccCooldown(st, src, ms) {
@@ -1344,7 +1457,7 @@ async function ccFetchGsPage(citesId, start, opts) {
   const url = CrossCheck.buildGsPageUrl(citesId, start, opts);
   let res;
   try {
-    res = await requestOnce(url, SCHOLAR_FETCH_INIT, 30000);
+    res = await scholarFetchSameOrigin(url, 30000);
   } catch (err) {
     // A timeout is usually a transient network/proxy hiccup, not a captcha.
     // Let callers cool down briefly without escalating the 2h/6h/24h streak.
@@ -1353,11 +1466,11 @@ async function ccFetchGsPage(citesId, start, opts) {
     // extension has no permission for, so fetch fails outright instead of
     // returning the 429. Offline is the only other plausible cause.
     if (typeof navigator !== 'undefined' && navigator.onLine === false) throw err;
-    throw new CcBlocked('gs', `Scholar 引用列表无法读取，可能被重定向到人机验证页（${err.message}）`);
+    throw new CcBlocked('gs', `Scholar 引用列表无法读取，可能被重定向到人机验证页（${err.message}）`, url);
   }
-  if (res.status === 429 || res.status === 503) throw new CcBlocked('gs', `Google Scholar 限流（HTTP ${res.status}）`);
+  if (res.status === 429 || res.status === 503) throw new CcBlocked('gs', `Google Scholar 限流（HTTP ${res.status}）`, url);
   const parsed = CrossCheck.parseCitesPage(res.body, start);
-  if (parsed.kind === 'blocked') throw new CcBlocked('gs', 'Google Scholar 要求人机验证');
+  if (parsed.kind === 'blocked') throw new CcBlocked('gs', 'Google Scholar 要求人机验证', url);
   if (!res.ok) throw new Error(`Google Scholar 引用列表 HTTP ${res.status}`);
   return parsed;
 }
@@ -1366,15 +1479,15 @@ async function ccFetchGsDetail(gsId, rawUrl) {
   const url = CrossCheck.buildGsDetailUrl(gsId, rawUrl);
   let res;
   try {
-    res = await requestOnce(url, SCHOLAR_FETCH_INIT, 25000);
+    res = await scholarFetchSameOrigin(url, 25000);
   } catch (err) {
     if (/请求超时/.test(String(err && err.message || ''))) throw err;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) throw err;
-    throw new CcBlocked('gs', `Scholar 论文详情页无法读取，可能被重定向到人机验证页（${err.message}）`);
+    throw new CcBlocked('gs', `Scholar 论文详情页无法读取，可能被重定向到人机验证页（${err.message}）`, url);
   }
-  if (res.status === 429 || res.status === 503) throw new CcBlocked('gs', `Google Scholar 限流（HTTP ${res.status}）`);
+  if (res.status === 429 || res.status === 503) throw new CcBlocked('gs', `Google Scholar 限流（HTTP ${res.status}）`, url);
   const parsed = CrossCheck.parseCitationDetail(res.body);
-  if (parsed.kind === 'blocked') throw new CcBlocked('gs', 'Google Scholar 要求人机验证');
+  if (parsed.kind === 'blocked') throw new CcBlocked('gs', 'Google Scholar 要求人机验证', url);
   if (!res.ok) throw new Error(`Google Scholar 论文详情页 HTTP ${res.status}`);
   return parsed;
 }
@@ -1670,7 +1783,7 @@ async function ccRunGsDetailJob(st, job, budget) {
   try {
     parsed = await ccFetchGsDetail(job.gsId, job.url);
   } catch (err) {
-    if (err instanceof CcBlocked) ccApplyBlock(st, 'gs', err.message);
+    if (err instanceof CcBlocked) ccApplyBlock(st, 'gs', err.message, err.url);
     else {
       ccNoteFailure(st, job, err);
       if (/请求超时/.test(String(err && err.message || ''))) ccCooldown(st, 'gs', CC_GS_ODD_PAGE_COOLDOWN_MS);
@@ -1739,7 +1852,7 @@ async function ccRunGsIncrementalJob(st, job, budget) {
       page = await ccFetchGsPage(citesId, cur.start, { sortByDate: true });
     } catch (err) {
       st.cursor = cur;
-      if (err instanceof CcBlocked) ccApplyBlock(st, 'gs', err.message);
+      if (err instanceof CcBlocked) ccApplyBlock(st, 'gs', err.message, err.url);
       else {
         ccNoteFailure(st, job, err);
         if (/请求超时/.test(String(err && err.message || ''))) ccCooldown(st, 'gs', CC_GS_ODD_PAGE_COOLDOWN_MS);
@@ -1816,7 +1929,7 @@ async function ccRunGsJob(st, job, budget) {
       page = await ccFetchGsPage(citesId, cur.start);
     } catch (err) {
       st.cursor = cur;
-      if (err instanceof CcBlocked) ccApplyBlock(st, 'gs', err.message);
+      if (err instanceof CcBlocked) ccApplyBlock(st, 'gs', err.message, err.url);
       else {
         ccNoteFailure(st, job, err);
         if (/请求超时/.test(String(err && err.message || ''))) ccCooldown(st, 'gs', CC_GS_ODD_PAGE_COOLDOWN_MS);

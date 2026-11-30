@@ -538,6 +538,18 @@ async function renderCrossCheckStatus() {
   const d = CrossCheck.describeStatus(st);
   const tail = st.summary && st.summary.papers ? ` · 综合引用 ${st.summary.union}` : '';
   el.textContent = d.text + tail;
+  if (st.status && st.status.state === 'blocked' && st.blocked && st.blocked.gs > Date.now()) {
+    const verifyUrl = (st.lastBlockedUrl && /^https:\/\/scholar\.google\.com\//i.test(st.lastBlockedUrl))
+      ? st.lastBlockedUrl
+      : 'https://scholar.google.com/scholar?hl=en&q=scholar';
+    const a = document.createElement('a');
+    a.href = verifyUrl;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.style.marginLeft = '6px';
+    a.textContent = '前往验证 ↗';
+    el.appendChild(a);
+  }
   el.className = 'hint' + (d.level === 'error' || d.level === 'warn' ? ' err' : d.level === 'ok' ? ' ok' : '');
 }
 
