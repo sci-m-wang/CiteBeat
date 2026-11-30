@@ -319,9 +319,18 @@ var CrossCheck = (function () {
       }
       pairs.push({ title: gp.title, gs: gp, s2: hits[0] || null, s2List: hits });
     }
+    const unmatched = [];
     for (const sp of s) {
-      if (!used.has(sp.id)) pairs.push({ title: sp.title, gs: null, s2: sp, s2List: [sp] });
+      if (used.has(sp.id)) continue;
+      const sk = citeKey(sp.title);
+      const existing = unmatched.find(u => sameTitle(citeKey(u.title), sk));
+      if (existing) {
+        existing.s2List.push(sp);
+      } else {
+        unmatched.push({ title: sp.title, gs: null, s2: sp, s2List: [sp] });
+      }
     }
+    pairs.push(...unmatched);
     return pairs;
   }
 
@@ -566,10 +575,18 @@ var CrossCheck = (function () {
   }
 
   // Only papers with positive citations on BOTH sources can have overlapping
-  // citing works. Single-source papers need zero citing-list requests.
+  // citing works across sources. Single-source papers need zero GS requests.
   function needsDedup(target) {
     return !!(target && target.gs && (target.gs.count || 0) > 0
       && target.s2 && (target.s2.count || 0) > 0);
+  }
+
+  // An S2-only paper that has multiple same-title duplicate records on S2
+  // (both with citations > 0) still benefits from a free S2-only union (0 GS
+  // requests) so citations appearing on both S2 records are not double-counted.
+  function needsS2OnlyDedup(target) {
+    if (!target || target.gs || !target.s2 || !Array.isArray(target.s2.items)) return false;
+    return target.s2.items.filter(x => x && (x.count || 0) > 0).length > 1;
   }
 
   // Install the latest per-paper counts from both sources. Anything that needs
@@ -691,7 +708,9 @@ var CrossCheck = (function () {
     const ts = now || Date.now();
     const jobs = pendingDetailJobs(state);
     for (const [pk, t] of Object.entries(state.targets)) {
-      if (!needsDedup(t)) continue;
+      const dedup = needsDedup(t);
+      const s2OnlyDup = !dedup && needsS2OnlyDedup(t);
+      if (!dedup && !s2OnlyDup) continue;
       const e = state.papers[pk] || {};
       if (!isS2Fresh(t.s2, e.s2)) {
         jobs.push({
@@ -703,6 +722,7 @@ var CrossCheck = (function () {
           readyAt: 0
         });
       }
+      if (!dedup) continue;
       const gsPlan = planGsSide(t, e, ts);
       if (gsPlan.state === 'full' || gsPlan.state === 'incremental') {
         jobs.push({
@@ -755,11 +775,12 @@ var CrossCheck = (function () {
       all.totalS2Count += s;
 
       const dedup = needsDedup(t);
+      const s2OnlyDup = !dedup && needsS2OnlyDedup(t);
       const sBound = s2LowerBound(t.s2);
       const mergedS2Count = t.s2 && Array.isArray(t.s2.items) ? t.s2.items.length : (t.s2 ? 1 : 0);
       let union, both, gsOnly, s2Only, gsList, s2List, fresh, calibrated, gsState;
 
-      if (!dedup) {
+      if (!dedup && !s2OnlyDup) {
         singleSourcePapers++;
         union = g + sBound;
         both = 0;
@@ -769,6 +790,19 @@ var CrossCheck = (function () {
         s2List = null;
         fresh = true;
         calibrated = true;
+        gsState = 'none';
+      } else if (s2OnlyDup) {
+        singleSourcePapers++;
+        const c = countCites(e);
+        const s2Ok = isS2Fresh(t.s2, e && e.s2);
+        union = Math.max(sBound, c.s2List);
+        both = 0;
+        gsOnly = 0;
+        s2Only = union;
+        gsList = null;
+        s2List = e && e.s2 ? e.s2.listSize : null;
+        fresh = s2Ok;
+        calibrated = !!(e && e.s2 && e.s2.at > 0);
         gsState = 'none';
       } else {
         dedupPapers++;
@@ -870,18 +904,27 @@ var CrossCheck = (function () {
       const g = t.gs ? (t.gs.count || 0) : 0;
       const s = t.s2 ? (t.s2.count || 0) : 0;
       const dedup = needsDedup(t);
+      const s2OnlyDup = !dedup && needsS2OnlyDedup(t);
       const sBound = s2LowerBound(t.s2);
       const mergedS2Ids = t.s2 && Array.isArray(t.s2.items)
         ? t.s2.items.map(it => it.id).filter(Boolean)
         : (t.s2 && t.s2.id ? [t.s2.id] : []);
       let citations, both, gsOnly, s2Only, verified, calibrated;
-      if (!dedup) {
+      if (!dedup && !s2OnlyDup) {
         citations = g + sBound;
         both = 0;
         gsOnly = g;
         s2Only = sBound;
         verified = true;
         calibrated = true;
+      } else if (s2OnlyDup) {
+        const c = countCites(e);
+        citations = Math.max(sBound, c.s2List);
+        both = 0;
+        gsOnly = 0;
+        s2Only = citations;
+        verified = isS2Fresh(t.s2, e && e.s2);
+        calibrated = !!(e && e.s2 && e.s2.at > 0);
       } else {
         const c = countCites(e);
         const gsPlan = planGsSide(t, e, ts);

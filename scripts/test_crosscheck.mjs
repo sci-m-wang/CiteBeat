@@ -418,6 +418,23 @@ const gsPage = (blocks, { total = '626', nextStarts = [] } = {}) =>
   check('once merged, no unmatched S2 remains -> 0 detail jobs', CC.pendingDetailJobs(stBefore).length === 0);
   check('merged lower bound uses max(GS=72, maxItem=40)=72 instead of double-counting 72+30=102',
     CC.summarize(stBefore, 2).union === 72, JSON.stringify(CC.summarize(stBefore, 2)));
+
+  // S2-only same-title duplicates (not on GS at all): group into 1 target and deduplicate via free S2 API only (0 GS jobs).
+  const s2OnlyDups = [
+    { id: 's_a', title: 'Same Title Only On S2 Preprint', citations: 4 },
+    { id: 's_b', title: 'Same Title Only On S2 Preprint', citations: 3 }
+  ];
+  const dupPairs = CC.pairPapers([], s2OnlyDups);
+  check('S2-only same-title duplicates fold into 1 pair', dupPairs.length === 1 && dupPairs[0].s2List.length === 2, JSON.stringify(dupPairs));
+  const stDup = CC.newState('k');
+  CC.reconcile(stDup, CC.buildTargets(dupPairs, {}), 1);
+  const dupJobs = CC.pendingJobs(stDup, 1);
+  check('S2-only duplicate queues 1 free S2 job and 0 GS jobs', dupJobs.length === 1 && dupJobs[0].src === 's2', JSON.stringify(dupJobs));
+  const dpk = Object.keys(stDup.targets)[0];
+  CC.applyList(stDup, dpk, 's2', [cite('C1'), cite('C2'), cite('C3'), cite('C4'), cite('C5')], 7, 2, { sig: stDup.targets[dpk].s2.sig });
+  check('S2-only duplicate deduplicates overlapping citations to 5 (not 4+3=7)',
+    CC.summarize(stDup, 2).union === 5 && CC.summarize(stDup, 2).complete === true,
+    JSON.stringify(CC.summarize(stDup, 2)));
 }
 
 say(`\n${passed} passed, ${failed} failed`);
