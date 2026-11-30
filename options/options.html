@@ -91,13 +91,14 @@
   <div id="combinedPanel" class="panel hidden">
     <div class="panel-title">CiteBeat 综合去重校准</div>
     <div class="hint">
-      <b>首次使用</b>会先即时给出保底综合数（单源论文直接计入，双源论文先取两边较大值），再在后台小批量建立本地引文底账。
+      <b>首次使用</b>会先即时给出保底综合数（单源论文直接计入，双源论文先取两边较大值），再以人类浏览速度在后台慢速建底账（每 5–8 分钟仅翻 1 页，每小时上限 8 次 / 每天上限 30 次）。
     </div>
     <div class="hint">
-      <b>日常增量</b>极度省请求：单源论文不查、S2 无独有引文的论文免查 Scholar，其余变动会合并抖动（每篇隔 6 小时）并按 Google Scholar 时间倒序仅翻前几页；遇到人机验证会自动停下退避，绝不清空已有数据。
+      <b>日常增量</b>极度省请求：单源论文不查、S2 无独有引文的论文免查 Scholar，其余变动合并抖动（每篇隔 6 小时）并按时间倒序仅翻前几页；遇到限流或超时会彻底静音退避（连主页也不戳），可随时一键暂停。
     </div>
     <div class="button-row">
       <button id="ccRun" type="button" class="secondary">立即核对增量</button>
+      <button id="ccPause" type="button" class="secondary">暂停后台校准</button>
       <button id="ccReset" type="button" class="secondary">重新全量校准</button>
     </div>
     <div id="ccStatus" class="hint"></div>

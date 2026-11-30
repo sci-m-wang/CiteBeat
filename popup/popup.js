@@ -262,8 +262,12 @@ function renderCombinedBar(settings, stored) {
     return { calibrated: false, complete: false, union: null, papers: 0 };
   }
 
-  if (s.complete) {
+  if (cc && cc.paused) {
+    $('ccMeta').textContent = '已暂停';
+  } else if (s.complete) {
     $('ccMeta').textContent = '已校准';
+  } else if (cc.status && cc.status.state === 'quota') {
+    $('ccMeta').textContent = '配额等待';
   } else if (cc.status && cc.status.state === 'cooling') {
     $('ccMeta').textContent = '待增量核对';
   } else if (s.dedupPapers > 0) {
@@ -347,7 +351,9 @@ async function render() {
     const link = document.getElementById('goOpt');
     if (link) link.addEventListener('click', (e) => { e.preventDefault(); chrome.runtime.openOptionsPage(); });
   } else if (state.lastError) {
-    const isWarning = state.lastError.startsWith('本次只抓到') || state.lastError.includes('已保留上次缓存');
+    const isWarning = state.lastError.startsWith('本次只抓到')
+      || state.lastError.includes('已保留上次缓存')
+      || state.lastError.includes('保留 GS 缓存');
     $('err').textContent = (isWarning ? '提示: ' : '错误: ') + state.lastError;
     $('err').classList.remove('hidden');
   } else {

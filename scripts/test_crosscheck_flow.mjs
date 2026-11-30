@@ -156,10 +156,12 @@ let world, env;
   env = await makeEnv(base(), world.handler);
   const ok = await env.mod.updateCitations({ crossCheckForce: true });
   await settle(env);
-  // Tick 1 spent 1 detail page (Alpha has comma citesId + Delta unmatched S2) + Beta (1 page);
-  // Tick 2 finishes Alpha's 2 GS pages.
-  ago(env);
-  await env.mod.ccTick({ force: true });
+  // With human-speed pacing (1 Scholar page/tick):
+  //   Tick 1: detail(Alpha)
+  //   Tick 2: Beta(1 page)
+  //   Tick 3: Alpha(page 1)
+  //   Tick 4: Alpha(page 2)
+  for (let t = 0; t < 3; t++) { ago(env); await env.mod.ccTick({ force: true }); }
   const s = cc(env).summary;
   check('main refresh succeeded', ok === true);
   check('single-source Gamma (GS-only) was NEVER queried on Scholar', !world.log.gsPages.some(p => p.cites === '31'), JSON.stringify(world.log.gsPages));
@@ -288,7 +290,9 @@ let world, env;
   const eM = await makeEnv(base(), wM.handler);
   await eM.mod.updateCitations({ crossCheckForce: true });
   await settle(eM);
-  // Detail check runs first (1 request) -> folds s_big into MM-InstructEval -> fetches both S2 lists + 1 GS list!
+  // Tick 1 runs 1 detail page (folds s_big + pulls both S2 lists); Tick 2 runs 1 GS page to finish!
+  ago(eM);
+  await eM.mod.ccTick({ force: true });
   check('detail page fetched once for comma-citesId GS paper', eq(wM.log.gsDetails, ['U:mm']), JSON.stringify(wM.log.gsDetails));
   check('both S2 versions folded into 1 target (no orphan MM-BigBench)', Object.keys(cc(eM).targets).length === 1 && cc(eM).summary.rows[0].mergedS2Count === 2, JSON.stringify(cc(eM).summary.rows));
   check('exact deduplicated CiteBeat total is 7 (no double counting of C3/C4)', eM.store.citations === '7' && cc(eM).summary.both === 4 && cc(eM).summary.s2Only === 2 && cc(eM).summary.gsOnly === 1, JSON.stringify(cc(eM).summary));
@@ -330,29 +334,85 @@ let world, env;
     JSON.stringify({ b: eDup.store.baselinePapers, c: eDup.store.citations }));
 }
 
-// ---- 5. Long Scholar list resumes across service-worker restart (capped at 2 pages/tick) ----
+// ---- 5. Long Scholar list resumes across service-worker restart (capped at 1 page/tick) ----
 {
-  say('[5] long list batches at 2 Scholar pages/tick and resumes cleanly across restarts');
+  say('[5] long list batches at 1 Scholar page/tick and resumes cleanly across restarts');
   const w = makeWorld({
-    gsPapers: [{ id: 'a', title: 'Alpha Paper On Citation Verification', n: 8, cites: '11,12' }],
+    gsPapers: [{ id: 'a', title: 'Alpha Paper On Citation Verification', n: 6, cites: '11' }],
     s2Papers: [{ paperId: 'sa', title: 'Alpha Paper On Citation Verification', citationCount: 1 }],
     s2Cites: { sa: ['Work S'] },
-    gsCites: { '11,12': {
-      0: { items: ['W1', 'W2'], next: 2 }, 2: { items: ['W3', 'W4'], next: 4 },
-      4: { items: ['W5', 'W6'], next: 6 }, 6: { items: ['W7', 'W8'], next: null } } }
+    gsCites: { '11': {
+      0: { items: ['W1', 'W2'], next: 2 },
+      2: { items: ['W3', 'W4'], next: 4 },
+      4: { items: ['W5', 'W6'], next: null } } }
   });
   const e1 = await makeEnv(base(), w.handler);
   await e1.mod.updateCitations();
   await settle(e1);
-  check('one batch is capped at 2 Scholar pages', w.log.gsPages.length === 2, JSON.stringify(w.log.gsPages));
-  check('immediate lower bound (8) already visible in citations & badge', e1.store.citations === '8' && e1.badge.text === '8');
-  check('cursor saved at offset 4', cc(e1).cursor && cc(e1).cursor.start === 4 && cc(e1).cursor.mode === 'full');
+  check('one batch is capped at 1 Scholar page', w.log.gsPages.length === 1, JSON.stringify(w.log.gsPages));
+  check('immediate lower bound (6) already visible in citations & badge', e1.store.citations === '6' && e1.badge.text === '6');
+  check('cursor saved at offset 2', cc(e1).cursor && cc(e1).cursor.start === 2 && cc(e1).cursor.mode === 'full');
+  const nextAl = e1.alarms.created.filter(a => a.name === 'crossCheckTick').pop();
+  check('next Scholar batch is spaced 5-8 minutes out', nextAl && (nextAl.info.when - Date.now()) >= 4.9 * 60000 && (nextAl.info.when - Date.now()) <= 8.2 * 60000);
 
   const e2 = await makeEnv(e1.store, w.handler);
   w.reset(); ago(e2);
   await e2.mod.ccTick();
-  check('resumes from saved offset [4, 6]', eq(w.log.gsPages.map(p => p.start), [4, 6]), JSON.stringify(w.log.gsPages));
-  check('combined total upgrades to 9 (8 GS + 1 S2-only) and cursor cleared', e2.store.citations === '9' && cc(e2).cursor === null);
+  ago(e2);
+  await e2.mod.ccTick();
+  check('resumes from saved offsets [2, 4]', eq(w.log.gsPages.map(p => p.start), [2, 4]), JSON.stringify(w.log.gsPages));
+  check('combined total upgrades to 7 (6 GS + 1 S2-only) and cursor cleared', e2.store.citations === '7' && cc(e2).cursor === null);
+}
+
+// ---- 5b. Hourly quota cap, backoff profile silence, pause toggle, and boot skip ----
+{
+  say('[5b] human-speed quota cap, backoff profile silence, pause/resume, and reload skip');
+  const wQ = makeWorld({
+    gsPapers: [{ id: 'a', title: 'Alpha Paper On Citation Verification', n: 4, cites: '11' }],
+    s2Papers: [{ paperId: 'sa', title: 'Alpha Paper On Citation Verification', citationCount: 2 }],
+    s2Cites: { sa: ['W1', 'W2'] },
+    gsCites: { '11': { 0: { items: ['W1', 'W2', 'W3', 'W4'], next: null } } }
+  });
+  const eQ = await makeEnv(base(), wQ.handler);
+  // Seed 8 GS requests in the past 10 minutes -> hourly quota exhausted!
+  const now = Date.now();
+  eQ.store.crossCheck = {
+    version: 2,
+    key: 'U|123',
+    gsReqLog: Array.from({ length: 8 }, (_, i) => now - 10 * 60000 + i * 1000)
+  };
+  await eQ.mod.updateCitations();
+  await settle(eQ);
+  check('hourly quota reached: 0 Scholar citing pages requested', wQ.log.gsPages.length === 0, JSON.stringify(wQ.log.gsPages));
+  check('status enters quota state (not error/blocked)', cc(eQ).status.state === 'quota', JSON.stringify(cc(eQ).status));
+
+  // Complete backoff silence: while blocked.gs > now and gsSeen exists, updateCitations skips fetchScholar!
+  wQ.reset();
+  cc(eQ).blocked.gs = Date.now() + 2 * HOUR;
+  const okSilent = await eQ.mod.updateCitations();
+  await settle(eQ);
+  check('during GS backoff, updateCitations makes 0 Scholar profile requests and uses gsSeen cache',
+    okSilent === true && wQ.log.profile === 0 && /冷却中/.test(eQ.store.lastError || ''),
+    JSON.stringify({ ok: okSilent, profile: wQ.log.profile, err: eQ.store.lastError }));
+
+  // Pause / resume toggle
+  cc(eQ).blocked.gs = 0;
+  cc(eQ).gsReqLog = [];
+  eQ.alarms.cleared.length = 0;
+  const pRes = await eQ.send({ type: 'crossCheckTogglePause' });
+  check('crossCheckTogglePause pauses and clears alarm',
+    pRes && pRes.ok === true && pRes.paused === true && cc(eQ).paused === true && eQ.alarms.cleared.includes('crossCheckTick'));
+  wQ.reset(); ago(eQ);
+  await eQ.mod.ccTick();
+  check('while paused, ccTick makes 0 Scholar requests', wQ.log.gsPages.length === 0);
+  const runWhilePaused = await eQ.send({ type: 'crossCheckRun' });
+  check('crossCheckRun refuses while paused', runWhilePaused && runWhilePaused.ok === false);
+  const rRes = await eQ.send({ type: 'crossCheckTogglePause' });
+  check('second toggle resumes calibration', rRes && rRes.ok === true && rRes.paused === false && cc(eQ).paused === false);
+
+  // Boot refresh skip when refreshed within 15 minutes
+  check('shouldSkipBootRefresh returns true right after a fresh update', await eQ.mod.shouldSkipBootRefresh(Date.now()) === true);
+  check('shouldSkipBootRefresh returns false after 20 minutes', await eQ.mod.shouldSkipBootRefresh(Date.now() + 20 * 60000) === false);
 }
 
 // ---- 6. Scholar captcha/block backoff & partial upstream resilience ----
@@ -372,7 +432,8 @@ let world, env;
   await e.mod.ccTick();
   check('second consecutive block escalates to ~6 hours', cc(e).blockStreak.gs === 2 && cc(e).blocked.gs - Date.now() > 5.9 * HOUR);
 
-  // If GS profile itself hits captcha while gsSeen cache exists, combined mode keeps working!
+  // If GS profile itself hits captcha (after backoff ended) while gsSeen cache exists, combined mode keeps working!
+  cc(e).blocked.gs = 0;
   w.profileMode = 'captcha';
   w.s2Papers[2].citationCount = 6; // Delta S2-only grew 5 -> 6
   const okFallback = await e.mod.updateCitations();

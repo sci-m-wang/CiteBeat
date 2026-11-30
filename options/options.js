@@ -523,12 +523,18 @@ async function renderCrossCheckStatus() {
   const { settings, crossCheck } = await chrome.storage.local.get(['settings', 'crossCheck']);
   const s = { ...DEFAULTS, ...(settings || {}) };
   const el = $('ccStatus');
+  const pauseBtn = $('ccPause');
   const selected = document.querySelector('input[name=source]:checked')?.value || s.source;
   if (selected !== 'combined') { setCcMessage(''); return; }
-  if (s.source !== 'combined') { setCcMessage('点击下方“保存”后即可启用 CiteBeat 综合来源。'); return; }
+  if (s.source !== 'combined') {
+    if (pauseBtn) pauseBtn.textContent = '暂停后台校准';
+    setCcMessage('点击下方“保存”后即可启用 CiteBeat 综合来源。');
+    return;
+  }
   if (!s.scholarId || !s.semanticScholarId) { setCcMessage('需要同时填写两个来源的作者 ID', true); return; }
   if (typeof CrossCheck === 'undefined') { setCcMessage('综合聚合模块未能加载', true); return; }
   const st = CrossCheck.normalizeState(crossCheck, `${s.scholarId}|${s.semanticScholarId}`);
+  if (pauseBtn) pauseBtn.textContent = st.paused ? '恢复后台校准' : '暂停后台校准';
   const d = CrossCheck.describeStatus(st);
   const tail = st.summary && st.summary.papers ? ` · 综合引用 ${st.summary.union}` : '';
   el.textContent = d.text + tail;
@@ -553,6 +559,7 @@ async function runCrossCheck(type, busy) {
 }
 
 $('ccRun').addEventListener('click', () => runCrossCheck('crossCheckRun', '正在核对增量…'));
+$('ccPause').addEventListener('click', () => runCrossCheck('crossCheckTogglePause', '正在切换状态…'));
 $('ccReset').addEventListener('click', () => runCrossCheck('crossCheckReset', '正在重新校准…'));
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && (changes.crossCheck || changes.settings)) renderCrossCheckStatus();

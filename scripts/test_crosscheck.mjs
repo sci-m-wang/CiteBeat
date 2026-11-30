@@ -435,6 +435,31 @@ const gsPage = (blocks, { total = '626', nextStarts = [] } = {}) =>
   check('S2-only duplicate deduplicates overlapping citations to 5 (not 4+3=7)',
     CC.summarize(stDup, 2).union === 5 && CC.summarize(stDup, 2).complete === true,
     JSON.stringify(CC.summarize(stDup, 2)));
+  // Rolling GS hourly (8/h) and daily (30/d) quota + paused status
+  const tq = 1_700_000_000_000;
+  const qSt = CC.newState('k');
+  for (let i = 0; i < CC.GS_HOURLY_CAP; i++) CC.recordGsRequest(qSt, tq - 10 * 60000 + i * 1000);
+  const q1 = CC.gsQuotaInfo(qSt, tq);
+  check('hourly quota cap triggers at 8 requests/hour and computes roll-off time',
+    q1.hourUsed === CC.GS_HOURLY_CAP && q1.readyAt === (tq - 10 * 60000) + 60 * 60000,
+    JSON.stringify(q1));
+  const qDay = CC.newState('k');
+  for (let i = 0; i < CC.GS_DAILY_CAP; i++) CC.recordGsRequest(qDay, tq - (20 * 3600000) + i * 30 * 60000);
+  const q2 = CC.gsQuotaInfo(qDay, tq);
+  check('daily quota cap triggers at 30 requests/24h even when hourly < 8',
+    q2.hourUsed < CC.GS_HOURLY_CAP && q2.dayUsed === CC.GS_DAILY_CAP && q2.readyAt === (tq - 20 * 3600000) + 24 * 3600000,
+    JSON.stringify(q2));
+  qSt.targets = { p: { title: 'P', gs: { id: 'g', citesId: '1', count: 4 }, s2: { id: 's', count: 3 } } };
+  qSt.plannedAt = tq;
+  qSt.summary = CC.summarize(qSt, tq);
+  qSt.status = { state: 'quota', at: tq };
+  check('quota status reports hourUsed/hourCap and dayUsed/dayCap',
+    /8\/8/.test(CC.describeStatus(qSt, tq).text) && /8\/30/.test(CC.describeStatus(qSt, tq).text),
+    CC.describeStatus(qSt, tq).text);
+  qSt.paused = true;
+  check('paused status overrides other states cleanly',
+    /已暂停/.test(CC.describeStatus(qSt, tq).text),
+    CC.describeStatus(qSt, tq).text);
 }
 
 say(`\n${passed} passed, ${failed} failed`);

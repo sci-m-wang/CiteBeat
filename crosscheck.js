@@ -33,10 +33,14 @@ var CrossCheck = (function () {
   const STATE_VERSION = 2;
   const GS_RESULT_CAP = 1000;            // Scholar never serves past the first 1000 hits
 
-  // Request-reduction thresholds for incremental Scholar sync.
+  // Request-reduction & human-speed quota thresholds for Scholar sync.
+  const HOUR_MS = 60 * 60 * 1000;
+  const DAY_MS = 24 * HOUR_MS;
+  const GS_HOURLY_CAP = 8;                            // max GS citing/detail requests per rolling hour
+  const GS_DAILY_CAP = 30;                            // max GS citing/detail requests per rolling 24h
   const GS_INC_MAX_DELTA = 50;
-  const GS_INC_MAX_AGE_MS = 300 * 24 * 60 * 60 * 1000; // scisbd=1 spans ~1 year
-  const GS_INC_COOLDOWN_MS = 6 * 60 * 60 * 1000;      // coalesce +1 jitters per paper
+  const GS_INC_MAX_AGE_MS = 300 * DAY_MS;             // scisbd=1 spans ~1 year
+  const GS_INC_COOLDOWN_MS = 6 * HOUR_MS;             // coalesce +1 jitters per paper
   const GS_INC_STOP_KNOWN = 5;                        // consecutive known hits => stop
   const GS_INC_MAX_PAGES = 3;                         // hard page cap per incremental check
   const GS_SMALL_PAPER_MAX = 30;                      // <=3 pages: cheap to re-fetch on drop
@@ -401,6 +405,8 @@ var CrossCheck = (function () {
       targets: {},
       papers: {},
       gsAliases: {},
+      gsReqLog: [],
+      paused: false,
       cursor: null,
       blocked: { gs: 0, s2: 0 },
       blockStreak: { gs: 0, s2: 0 },
@@ -433,6 +439,9 @@ var CrossCheck = (function () {
         }
       }
     }
+    const reqLog = Array.isArray(raw.gsReqLog)
+      ? raw.gsReqLog.map(Number).filter(t => Number.isFinite(t) && t > 0)
+      : [];
     const out = {
       ...base,
       ...raw,
@@ -440,6 +449,8 @@ var CrossCheck = (function () {
       targets: isObj(raw.targets) ? raw.targets : {},
       papers,
       gsAliases: isObj(raw.gsAliases) ? raw.gsAliases : {},
+      gsReqLog: reqLog,
+      paused: !!raw.paused,
       blocked: { ...base.blocked, ...(isObj(raw.blocked) ? raw.blocked : {}) },
       blockStreak: { ...base.blockStreak, ...(isObj(raw.blockStreak) ? raw.blockStreak : {}) },
       failures: isObj(raw.failures) ? raw.failures : {},
@@ -963,6 +974,34 @@ var CrossCheck = (function () {
     };
   }
 
+  // Rolling hourly/daily quota guard for Google Scholar citing/detail requests.
+  function gsQuotaInfo(state, now) {
+    const ts = now || Date.now();
+    const raw = Array.isArray(state && state.gsReqLog) ? state.gsReqLog : [];
+    const dayLog = raw.filter(t => t > ts - DAY_MS && t <= ts + 60000).sort((a, b) => a - b);
+    const hourLog = dayLog.filter(t => t > ts - HOUR_MS);
+    let readyAt = 0;
+    if (dayLog.length >= GS_DAILY_CAP) {
+      readyAt = Math.max(readyAt, dayLog[dayLog.length - GS_DAILY_CAP] + DAY_MS);
+    }
+    if (hourLog.length >= GS_HOURLY_CAP) {
+      readyAt = Math.max(readyAt, hourLog[hourLog.length - GS_HOURLY_CAP] + HOUR_MS);
+    }
+    return {
+      hourUsed: hourLog.length,
+      hourCap: GS_HOURLY_CAP,
+      dayUsed: dayLog.length,
+      dayCap: GS_DAILY_CAP,
+      readyAt
+    };
+  }
+
+  function recordGsRequest(state, now) {
+    const ts = now || Date.now();
+    const prev = Array.isArray(state.gsReqLog) ? state.gsReqLog : [];
+    state.gsReqLog = [...prev.filter(t => t > ts - DAY_MS), ts].slice(-GS_DAILY_CAP * 2);
+  }
+
   // ---------- human-readable status, shared by the popup and the options page ----------
   function pad2(n) { return String(n).padStart(2, '0'); }
   function clock(ts) { const d = new Date(ts); return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`; }
@@ -970,6 +1009,11 @@ var CrossCheck = (function () {
   // { level: 'ok' | 'info' | 'warn' | 'error', text } for a stored state.
   function describeStatus(state, now) {
     now = now || Date.now();
+    if (state && state.paused) {
+      const s0 = state.summary;
+      const p0 = s0 && s0.dedupPapers > 0 ? `（已校准 ${s0.verifiedDedupPapers}/${s0.dedupPapers} 篇双源论文）` : '';
+      return { level: 'info', text: `已暂停后台引文校准${p0}，暂停期间不再向 Google Scholar 抓取引文页` };
+    }
     if (!state || !state.summary) {
       if (state && state.lastError) return { level: 'error', text: state.lastError };
       return { level: 'info', text: '尚未开始。填写两个作者 ID 并保存后，会立即出保底数并在后台缓慢校准。' };
@@ -982,9 +1026,19 @@ var CrossCheck = (function () {
       : `已完成 ${s.verifiedPapers}/${s.papers} 篇`;
 
     switch (state.status && state.status.state) {
+      case 'paused':
+        return { level: 'info', text: `已暂停后台引文校准（${progress}），暂停期间不再抓取引文页` };
+      case 'quota': {
+        const q = gsQuotaInfo(state, now);
+        const when = q.readyAt > now ? `约 ${clock(q.readyAt)} 后自动继续` : '稍后自动继续';
+        return {
+          level: 'info',
+          text: `已达 Scholar 保护配额（本小时 ${q.hourUsed}/${q.hourCap} · 今日 ${q.dayUsed}/${q.dayCap}），${when}（${progress}）`
+        };
+      }
       case 'blocked': {
         const parts = [];
-        if (gsWait) parts.push(`Google Scholar 要求人机验证，已暂停抓取引文列表，约 ${clock(state.blocked.gs)} 后自动重试。可先在浏览器打开 scholar.google.com 完成验证`);
+        if (gsWait) parts.push(`Google Scholar 暂时受限或要求验证，已暂停全部 Scholar 请求，约 ${clock(state.blocked.gs)} 后自动重试。可先在浏览器打开 scholar.google.com 检查`);
         if (s2Wait) parts.push(`Semantic Scholar 暂时限流，约 ${clock(state.blocked.s2)} 后重试`);
         return { level: 'warn', text: (parts.join('；') || '暂停中，稍后自动重试') + `（${progress}，期间已保留保底引用数）` };
       }
@@ -1002,7 +1056,7 @@ var CrossCheck = (function () {
         const extras = [];
         if (s.detailJobs > 0) extras.push(`${s.detailJobs} 篇多版本合并待核对`);
         if (s.singleSourcePapers) extras.push(`已跳过 ${s.singleSourcePapers} 篇单源论文`);
-        return { level: 'info', text: `后台校准中：${progress}${extras.length ? `（${extras.join('，')}）` : ''}。每次只翻少量页，可放心关闭窗口` };
+        return { level: 'info', text: `后台慢速校准中：${progress}${extras.length ? `（${extras.join('，')}）` : ''}。每 5–8 分钟仅翻 1 页（每小时 ≤ ${GS_HOURLY_CAP} / 每天 ≤ ${GS_DAILY_CAP}），可随时暂停` };
       }
       default:
         if (s.papers === 0) return { level: 'info', text: '暂时没有可合并的论文' };
@@ -1024,8 +1078,9 @@ var CrossCheck = (function () {
     classifyCitesPage, parseCitesPage, parseS2Citations,
     pairPapers, buildTargets, needsDedup, countCites,
     newState, normalizeState, applyList, mergeIncremental, stepGsIncremental,
-    reconcile, planGsSide, pendingDetailJobs, pendingJobs, summarize, buildCombinedSnapshot, describeStatus,
-    GS_RESULT_CAP, GS_INC_MAX_DELTA, GS_INC_COOLDOWN_MS, GS_INC_STOP_KNOWN, GS_INC_MAX_PAGES,
-    GS_SMALL_PAPER_MAX, GS_DROP_MIN, GS_DROP_RATIO, SOURCES
+    reconcile, planGsSide, pendingDetailJobs, pendingJobs, summarize, buildCombinedSnapshot,
+    gsQuotaInfo, recordGsRequest, describeStatus,
+    GS_RESULT_CAP, GS_HOURLY_CAP, GS_DAILY_CAP, GS_INC_MAX_DELTA, GS_INC_COOLDOWN_MS,
+    GS_INC_STOP_KNOWN, GS_INC_MAX_PAGES, GS_SMALL_PAPER_MAX, GS_DROP_MIN, GS_DROP_RATIO, SOURCES
   };
 })();

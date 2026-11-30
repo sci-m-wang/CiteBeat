@@ -133,7 +133,7 @@ export async function makeEnv(initial, fetchHandler, opts = {}) {
   };
 
   const wanted = ['updateCitations', 'healPoisonedState', 'ensureStorageSchema', 'maybeReportSnapshot',
-                  'restoreBadgeFromStorage', 'ccTick', 'ccLoad', 'ccExclusive', 'ccBoot'];
+                  'restoreBadgeFromStorage', 'shouldSkipBootRefresh', 'ccTick', 'ccLoad', 'ccExclusive', 'ccBoot'];
   const exported = wanted.filter(n => new RegExp(`function ${n}\\b`).test(SRC));
   // opts.noCrossCheck reproduces importScripts failing in the real worker.
   const cc = opts.noCrossCheck ? '' : CC_SRC;

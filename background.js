@@ -57,15 +57,15 @@ try {
 const CC_STORAGE_KEY = 'crossCheck';
 const CC_ALARM = 'crossCheckTick';
 const CC_S2_JOBS_PER_TICK = 4;                 // Semantic Scholar is an API: cheap
-const CC_GS_PAGES_PER_TICK = 2;                // Scholar search pages: gentle pacing
-const CC_GS_PAGE_DELAY_MS = [4500, 9000];      // pause between Scholar pages
+const CC_GS_PAGES_PER_TICK = 1;                // Human-speed pacing: 1 Scholar page per tick
+const CC_GS_PAGE_DELAY_MS = [4500, 9000];      // safety pause if budget > 1
 const CC_S2_DELAY_MS = 1500;
-const CC_TICK_GAP_MS = 90 * 1000;
+const CC_S2_TICK_GAP_MS = 60 * 1000;           // cheap S2 batches: every minute
+const CC_GS_TICK_GAP_MS = [5 * 60 * 1000, 8 * 60 * 1000]; // Scholar batches: 5-8 min jitter
+const BOOT_REFRESH_SKIP_MS = 15 * 60 * 1000;   // don't re-hit Scholar right after reload
 const CC_GS_BACKOFF_HOURS = [2, 6, 24];        // grows with each consecutive block
-// A page we cannot read, or an empty list for a paper that has citations, looks
-// like a block in disguise or a markup change. Either way, asking again for the
-// next paper straight away is pointless, so cool Scholar down briefly. Unlike a
-// real block this does not escalate.
+// A page we cannot read, an empty list for a paper that has citations, or a
+// network timeout cools Scholar down briefly without escalating the block streak.
 const CC_GS_ODD_PAGE_COOLDOWN_MS = 30 * 60 * 1000;
 const CC_S2_BACKOFF_MS = 10 * 60 * 1000;
 const CC_MAX_FAILURES = 3;
@@ -1248,13 +1248,16 @@ function ccSlimPapers(papers) {
   return out;
 }
 
-// When is a job allowed to run? Blocks, repeated failures, and (unless forced)
-// the per-paper incremental cooldown all push it into the future.
+// When is a job allowed to run? Blocks, repeated failures, rolling Scholar
+// hourly/daily quotas, and (unless forced) the per-paper incremental cooldown
+// all push it into the future.
 function ccJobReadyAt(st, job, force) {
+  const now = Date.now();
   const f = st.failures[ccFailKey(job)];
   const parked = f && f.n >= CC_MAX_FAILURES ? f.at + CC_FAILURE_PARK_MS : 0;
   const cooldown = force ? 0 : (job.readyAt || 0);
-  return Math.max(st.blocked[job.src] || 0, parked, cooldown);
+  const quota = (!force && job.src === 'gs') ? CrossCheck.gsQuotaInfo(st, now).readyAt : 0;
+  return Math.max(st.blocked[job.src] || 0, parked, cooldown, quota);
 }
 
 function ccNoteFailure(st, job, err) {
@@ -1277,8 +1280,14 @@ function ccCooldown(st, src, ms) {
   st.blocked[src] = Math.max(st.blocked[src] || 0, Date.now() + ms);
 }
 
+function ccClock(ts) {
+  const d = new Date(ts);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
 function ccFinalStatus(st) {
   const now = Date.now();
+  if (st.paused) return { state: 'paused', at: now };
   const sum = CrossCheck.summarize(st, now);
   if (sum.complete) return { state: 'idle', at: now };
   const jobs = CrossCheck.pendingJobs(st, now);
@@ -1287,12 +1296,17 @@ function ccFinalStatus(st) {
     if (anyBlocked && jobs.every(j => st.blocked[j.src] > now)) {
       return { state: 'blocked', at: now };
     }
-    const coolingOnly = jobs.every(j => {
+    const isParked = (j) => {
       const f = st.failures[ccFailKey(j)];
-      const parked = f && f.n >= CC_MAX_FAILURES && f.at + CC_FAILURE_PARK_MS > now;
-      return !(st.blocked[j.src] > now) && !parked && (j.readyAt || 0) > now;
-    });
+      return !!(f && f.n >= CC_MAX_FAILURES && f.at + CC_FAILURE_PARK_MS > now);
+    };
+    const coolingOnly = jobs.every(j => !(st.blocked[j.src] > now) && !isParked(j) && (j.readyAt || 0) > now);
     if (coolingOnly) return { state: 'cooling', at: now };
+    const quotaAt = CrossCheck.gsQuotaInfo(st, now).readyAt;
+    const quotaOnly = quotaAt > now && jobs.every(j =>
+      !(st.blocked[j.src] > now) && !isParked(j) && ((j.src === 'gs' && quotaAt > now) || (j.readyAt || 0) > now)
+    );
+    if (quotaOnly) return { state: 'quota', at: now };
     return { state: anyBlocked ? 'blocked' : 'error', at: now };
   }
   if (jobs.length) return { state: 'running', at: now };
@@ -1359,9 +1373,15 @@ async function ccFetchGsDetail(gsId, rawUrl) {
 function fetchCombined(settings, opts) {
   return ccExclusive(async () => {
     const now = Date.now();
+    const force = !!(opts && opts.crossCheckForce);
     const st = await ccLoad(settings);
+    const hasGsCache = !!(st.gsSeen && Object.keys(st.gsSeen).length > 0);
+    // Complete backoff silence: never poke Google Scholar's profile page during
+    // an active GS backoff/cooldown when we already have cached GS counts.
+    const skipGsForBackoff = !force && hasGsCache && st.blocked && st.blocked.gs > now;
+
     const [gsOutcome, s2Outcome] = await Promise.allSettled([
-      fetchScholar(settings.scholarId),
+      skipGsForBackoff ? Promise.resolve({ cached: true, papers: st.gsSeen }) : fetchScholar(settings.scholarId),
       fetchSemanticScholar(settings.semanticScholarId)
     ]);
 
@@ -1371,7 +1391,10 @@ function fetchCombined(settings, opts) {
     let gsErr = null;
     let s2Err = null;
 
-    if (gsOutcome.status === 'fulfilled') {
+    if (skipGsForBackoff) {
+      gsPapers = st.gsSeen;
+      warnings.push(`Google Scholar 正在冷却中（约 ${ccClock(st.blocked.gs)} 后恢复），本次仅更新 Semantic Scholar 并保留 GS 缓存`);
+    } else if (gsOutcome.status === 'fulfilled') {
       const fetchedGs = gsOutcome.value.papers;
       const prevGsCount = Object.keys(st.gsSeen || {}).length;
       const newGsCount = Object.keys(fetchedGs || {}).length;
@@ -1387,7 +1410,8 @@ function fetchCombined(settings, opts) {
       gsErr = gsOutcome.reason;
       const msg = String(gsErr && gsErr.message || gsErr);
       if (/人机验证|HTTP 429|HTTP 503/i.test(msg)) ccApplyBlock(st, 'gs');
-      if (st.gsSeen && Object.keys(st.gsSeen).length > 0) {
+      else ccCooldown(st, 'gs', CC_GS_ODD_PAGE_COOLDOWN_MS);
+      if (hasGsCache) {
         gsPapers = st.gsSeen;
         warnings.push(`Google Scholar 暂时无法读取（已保留上次缓存）：${msg}`);
       }
@@ -1444,7 +1468,7 @@ function fetchCombined(settings, opts) {
       },
       partialWarning: warnings.join('；'),
       calibrated: snap.summary.calibrated,
-      needTick: CrossCheck.pendingJobs(st, now).length > 0
+      needTick: !st.paused && CrossCheck.pendingJobs(st, now).length > 0
     };
   });
 }
@@ -1577,11 +1601,16 @@ async function syncCombinedProjection(settings, st) {
 }
 
 async function ccScheduleNext(st) {
+  if (st.paused) { await chrome.alarms.clear(CC_ALARM); return; }
   const now = Date.now();
   const jobs = CrossCheck.pendingJobs(st, now);
   if (!jobs.length) { await chrome.alarms.clear(CC_ALARM); return; }
+  const gsGap = ccJitter(CC_GS_TICK_GAP_MS);
   let when = Infinity;
-  for (const j of jobs) when = Math.min(when, Math.max(ccJobReadyAt(st, j, false), now + CC_TICK_GAP_MS));
+  for (const j of jobs) {
+    const gap = j.src === 's2' ? CC_S2_TICK_GAP_MS : gsGap;
+    when = Math.min(when, Math.max(ccJobReadyAt(st, j, false), now + gap));
+  }
   chrome.alarms.create(CC_ALARM, { when });
 }
 
@@ -1621,6 +1650,7 @@ async function ccRunGsDetailJob(st, job, budget) {
   if (budget <= 0) return { budget: 0, progressed: false };
   if (budget < CC_GS_PAGES_PER_TICK) await ccSleep(ccJitter(CC_GS_PAGE_DELAY_MS));
   budget--;
+  CrossCheck.recordGsRequest(st, Date.now());
 
   let parsed;
   try {
@@ -1684,6 +1714,7 @@ async function ccRunGsIncrementalJob(st, job, budget) {
   while (budget > 0) {
     if (budget < CC_GS_PAGES_PER_TICK) await ccSleep(ccJitter(CC_GS_PAGE_DELAY_MS));
     budget--;
+    CrossCheck.recordGsRequest(st, Date.now());
 
     let page;
     try {
@@ -1756,6 +1787,7 @@ async function ccRunGsJob(st, job, budget) {
     // The alarm already spaces batches apart; only pause between pages of one batch.
     if (budget < CC_GS_PAGES_PER_TICK) await ccSleep(ccJitter(CC_GS_PAGE_DELAY_MS));
     budget--;
+    CrossCheck.recordGsRequest(st, Date.now());
 
     let page;
     try {
@@ -1812,9 +1844,18 @@ function ccTick(opts) {
     const settings = await getSettings();
     if (!ccConfigured(settings)) { await chrome.alarms.clear(CC_ALARM); return; }
     const st = await ccLoad(settings);
+    if (st.paused) {
+      st.status = ccFinalStatus(st);
+      await ccSave(st);
+      await chrome.alarms.clear(CC_ALARM);
+      return;
+    }
     const t0 = Date.now();
+    const pendingNow = CrossCheck.pendingJobs(st, t0);
+    const hasReadyS2 = pendingNow.some(j => j.src === 's2' && ccJobReadyAt(st, j, force) <= t0);
+    const minGap = hasReadyS2 ? CC_S2_TICK_GAP_MS : CC_GS_TICK_GAP_MS[0];
     // Several triggers (alarm, refresh, button) can land together; one batch per gap.
-    if (!force && t0 - (st.lastTickAt || 0) < CC_TICK_GAP_MS - 5000) { await ccScheduleNext(st); return; }
+    if (!force && t0 - (st.lastTickAt || 0) < minGap - 5000) { await ccScheduleNext(st); return; }
     if (force) { st.blocked = { gs: 0, s2: 0 }; st.failures = {}; }
     st.lastTickAt = t0;
 
@@ -1901,14 +1942,28 @@ async function ccBoot() {
 // ---------- Delayed first run ----------
 let lastUpdateCompletedAt = 0;
 
+async function shouldSkipBootRefresh(now = Date.now()) {
+  const settings = await getSettings();
+  const trackingKey = getTrackingKey(settings);
+  if (!trackingKey) return false;
+  const { lastUpdatedAt, currentPapersKey } = await chrome.storage.local.get(['lastUpdatedAt', 'currentPapersKey']);
+  return currentPapersKey === trackingKey
+    && Number.isFinite(Number(lastUpdatedAt))
+    && Number(lastUpdatedAt) > 0
+    && (now - Number(lastUpdatedAt)) < BOOT_REFRESH_SKIP_MS;
+}
+
 async function delayedUpdateWithRetry() {
   const scheduledAt = Date.now();
   await new Promise(r => setTimeout(r, 5000));
   if (lastUpdateCompletedAt >= scheduledAt) return;
+  if (await shouldSkipBootRefresh()) return;
   const ok = await updateCitations();
   if (!ok && lastUpdateCompletedAt < scheduledAt) {
     await new Promise(r => setTimeout(r, 15000));
-    if (lastUpdateCompletedAt < scheduledAt) await updateCitations();
+    if (lastUpdateCompletedAt < scheduledAt && !(await shouldSkipBootRefresh())) {
+      await updateCitations();
+    }
   }
 }
 
@@ -2038,12 +2093,33 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           sendResponse({ ok: false, error: '请先选择“CiteBeat 综合”来源，并填写两个作者 ID' });
           return;
         }
+        const stNow = await ccLoad(settings);
+        if (stNow.paused) {
+          sendResponse({ ok: false, error: '后台校准已暂停，请先点“恢复后台校准”' });
+          return;
+        }
         // Refresh first so the plan is built from current counts. If the
         // refresh itself fails (say Scholar is blocking), still work from the
         // last known plan rather than doing nothing.
         const ok = await updateCitations({ crossCheckForce: true });
         if (!ok) ccTick({ force: true }).catch(err => console.warn('[crosscheck] run failed:', err));
         sendResponse({ ok });
+      } else if (msg?.type === 'crossCheckTogglePause') {
+        const settings = await getSettings();
+        if (!ccConfigured(settings)) {
+          sendResponse({ ok: false, error: '请先选择“CiteBeat 综合”来源，并填写两个作者 ID' });
+          return;
+        }
+        let nextPaused = false;
+        await ccExclusive(async () => {
+          const st = await ccLoad(settings);
+          st.paused = !st.paused;
+          nextPaused = st.paused;
+          st.status = ccFinalStatus(st);
+          await ccSave(st);
+          await ccScheduleNext(st);
+        });
+        sendResponse({ ok: true, paused: nextPaused });
       } else if (msg?.type === 'crossCheckReset') {
         const settings = await getSettings();
         if (!ccConfigured(settings)) {
@@ -2055,6 +2131,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           st.papers = {};
           st.gsAliases = {};
           st.cursor = null;
+          st.paused = false;
           st.blocked = { gs: 0, s2: 0 };
           st.blockStreak = { gs: 0, s2: 0 };
           st.failures = {};
