@@ -316,8 +316,22 @@ const gsPage = (blocks, { total = '626', nextStarts = [] } = {}) =>
 
   check('garbage becomes fresh state', CC.normalizeState('nope', 'k').key === 'k');
   check('another author pair is discarded', CC.normalizeState({ version: 2, key: 'other', papers: { x: {} } }, 'k').papers.x === undefined);
-  const upgraded = CC.normalizeState({ version: 1, key: 'k', plannedAt: 9, papers: { p: { cites: {}, gs: { count: 4, at: 5, listSize: 4 } } } }, 'k');
+  const upgraded = CC.normalizeState({
+    version: 1,
+    key: 'k',
+    plannedAt: 9,
+    targets: {
+      p: { title: 'Paired', gs: { id: 'g', citesId: '1', count: 10 }, s2: { id: 's', count: 6 } },
+      q: { title: 'S2 Only', gs: null, s2: { id: 's2', count: 4 } }
+    },
+    papers: { p: { cites: {}, gs: { count: 10, at: 5, listSize: 10 } } },
+    // Old v1 summary missing totalGsCount, totalS2Count, dedupPapers, calibrated
+    summary: { union: 4, both: 0, gsOnly: 0, s2Only: 4, papers: 2, verifiedPapers: 1, complete: false }
+  }, 'k');
   check('v1 state upgrades seamlessly to v2 with fullAt preserved', upgraded.version === 2 && upgraded.papers.p.gs.fullAt === 5, JSON.stringify(upgraded.papers.p));
+  check('v1 upgrade recomputes summary so totalGsCount/totalS2Count/dedupPapers are never undefined',
+    upgraded.summary && upgraded.summary.totalGsCount === 10 && upgraded.summary.totalS2Count === 10 && upgraded.summary.dedupPapers === 1 && upgraded.summary.union === 14,
+    JSON.stringify(upgraded.summary));
 }
 
 // ---- 12. status text ----

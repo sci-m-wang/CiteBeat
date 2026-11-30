@@ -308,7 +308,7 @@ var CrossCheck = (function () {
         }
       }
     }
-    return {
+    const out = {
       ...base,
       ...raw,
       version: STATE_VERSION,
@@ -320,6 +320,14 @@ var CrossCheck = (function () {
       status: isObj(raw.status) ? raw.status : base.status,
       cursor: isObj(raw.cursor) ? raw.cursor : null
     };
+    const staleSummary = raw.version !== STATE_VERSION
+      || (out.summary && (!Number.isFinite(out.summary.totalGsCount) || !Number.isFinite(out.summary.dedupPapers)));
+    if (staleSummary) {
+      out.summary = out.plannedAt > 0 || Object.keys(out.targets).length > 0
+        ? summarize(out)
+        : null;
+    }
+    return out;
   }
 
   function entryOf(state, pk) {

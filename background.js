@@ -191,11 +191,27 @@ function assertScholarProfile(html) {
 // them. Only Scholar requests do this: the Semantic Scholar API and the
 // reporting endpoint keep credentials 'omit'.
 const SCHOLAR_FETCH_INIT = { credentials: 'include' };
+const PROFILE_FETCH_TIMEOUT_MS = 20000;
+
+async function fetchWithTimeout(url, init, timeoutMs = PROFILE_FETCH_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...(init || {}), signal: controller.signal });
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      throw new Error(`请求超时（${Math.round(timeoutMs / 1000)}s）`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 async function fetchScholar(userId) {
   // Total citations from the first page; papers paginated via cstart.
   const firstUrl = `https://scholar.google.com/citations?user=${encodeURIComponent(userId)}&hl=en&cstart=0&pagesize=100`;
-  const firstRes = await fetch(firstUrl, SCHOLAR_FETCH_INIT);
+  const firstRes = await fetchWithTimeout(firstUrl, SCHOLAR_FETCH_INIT);
   if (!firstRes.ok) throw new Error(`Google Scholar HTTP ${firstRes.status}`);
   const firstHtml = await firstRes.text();
   assertScholarProfile(firstHtml);
@@ -215,7 +231,7 @@ async function fetchScholar(userId) {
   let lastCount = Object.keys(papers).length;
   while (lastCount >= cstart && cstart < hardCap) {
     const url = `https://scholar.google.com/citations?user=${encodeURIComponent(userId)}&hl=en&cstart=${cstart}&pagesize=100`;
-    const res = await fetch(url, SCHOLAR_FETCH_INIT);
+    const res = await fetchWithTimeout(url, SCHOLAR_FETCH_INIT);
     if (!res.ok) break;
     const html = await res.text();
     const before = Object.keys(papers).length;
@@ -297,7 +313,7 @@ function parseScholarRows(html, papers) {
 async function fetchSemanticScholar(authorId) {
   const base = `https://api.semanticscholar.org/graph/v1/author/${encodeURIComponent(authorId)}`;
   // Author metadata for total & expected paperCount
-  const authorRes = await fetch(`${base}?fields=citationCount,paperCount,hIndex,name`, { credentials: 'omit' });
+  const authorRes = await fetchWithTimeout(`${base}?fields=citationCount,paperCount,hIndex,name`, { credentials: 'omit' });
   if (!authorRes.ok) throw new Error(`Semantic Scholar author HTTP ${authorRes.status}`);
   const author = await authorRes.json();
   const expectedPaperCount = Number.isFinite(author.paperCount) ? author.paperCount : null;
@@ -312,7 +328,7 @@ async function fetchSemanticScholar(authorId) {
   const hardCap = Math.max(2000, (expectedPaperCount || 0) + 200);
   while (true) {
     const url = `${base}/papers?fields=title,citationCount,externalIds,url&limit=${limit}&offset=${offset}`;
-    const res = await fetch(url, { credentials: 'omit' });
+    const res = await fetchWithTimeout(url, { credentials: 'omit' });
     if (!res.ok) throw new Error(`Semantic Scholar papers HTTP ${res.status}`);
     const data = await res.json();
     const items = Array.isArray(data.data) ? data.data : [];
@@ -710,6 +726,7 @@ async function updateCitations(opts = {}) {
       console.warn('[citations] fetch returned 0 papers; keeping previous currentPapers/baseline');
     }
     await chrome.storage.local.set(patch);
+    lastUpdateCompletedAt = Date.now();
 
     chrome.action.setBadgeBackgroundColor({ color: '#1e4fc2' });
     chrome.action.setBadgeText({ text: trimBadge(total) });
@@ -1416,13 +1433,14 @@ function fetchCombined(settings, opts) {
 // Project updated combined counts into top-level CiteBeat storage after a
 // background batch finishes calibrating or incrementally verifying papers.
 async function syncCombinedProjection(settings, st) {
-  if (!ccConfigured(settings) || ccKey(settings) !== st.key) return;
+  const active = await getSettings();
+  if (!ccConfigured(active) || ccKey(active) !== st.key) return;
   const now = Date.now();
   const snap = CrossCheck.buildCombinedSnapshot(st, now);
   const paperCount = Object.keys(snap.papers).length;
   if (paperCount === 0) return;
 
-  const trackingKey = getTrackingKey(settings);
+  const trackingKey = getTrackingKey(active);
   const prev = await chrome.storage.local.get([
     'currentPapers',
     'currentPapersKey',
@@ -1432,7 +1450,7 @@ async function syncCombinedProjection(settings, st) {
     'citationHistory',
     'citations'
   ]);
-  if (prev.currentPapersKey && prev.currentPapersKey !== trackingKey) return;
+  const keyChanged = !!(prev.currentPapersKey && prev.currentPapersKey !== trackingKey);
 
   const patch = {
     citations: snap.total,
@@ -1450,11 +1468,15 @@ async function syncCombinedProjection(settings, st) {
     }
   };
 
-  // Initial calibration guard: when a paper moves from its initial max(GS, S2)
-  // lower bound to its first deduplicated union, lift its unverified baseline
-  // by the discovered historical overlap so old S2-only citations are not
-  // misreported as brand-new citations in the current period.
-  if (prev.baselineKey === trackingKey && prev.baselinePapers) {
+  if (keyChanged || !prev.baselinePapers || !prev.baselineAt || prev.baselineKey !== trackingKey) {
+    patch.baselinePapers = snap.papers;
+    patch.baselineAt = now;
+    patch.baselineKey = trackingKey;
+  } else if (prev.baselineKey === trackingKey && prev.baselinePapers) {
+    // Initial calibration guard: when a paper moves from its initial max(GS, S2)
+    // lower bound to its first deduplicated union, lift its unverified baseline
+    // by the discovered historical overlap so old S2-only citations are not
+    // misreported as brand-new citations in the current period.
     const nextBaseline = { ...prev.baselinePapers };
     let baselineChanged = false;
     for (const [pk, cur] of Object.entries(snap.papers)) {
@@ -1743,20 +1765,46 @@ function ccTick(opts) {
   });
 }
 
+async function restoreBadgeFromStorage() {
+  const { citations, lastError } = await chrome.storage.local.get(['citations', 'lastError']);
+  if (citations) {
+    chrome.action.setBadgeBackgroundColor({ color: '#1e4fc2' });
+    chrome.action.setBadgeText({ text: trimBadge(citations) });
+  } else if (lastError) {
+    chrome.action.setBadgeBackgroundColor({ color: '#b00020' });
+    chrome.action.setBadgeText({ text: 'ERR' });
+  }
+}
+
 async function ccBoot() {
   if (!ccAvailable()) return;
   const settings = await getSettings();
   if (!ccConfigured(settings)) return;
-  await ccScheduleNext(await ccLoad(settings));
+  const stored = await chrome.storage.local.get(CC_STORAGE_KEY);
+  const raw = stored[CC_STORAGE_KEY];
+  const st = CrossCheck.normalizeState(raw, ccKey(settings));
+  const needsPersist = raw && (raw.version !== st.version || !raw.summary || !Number.isFinite(raw.summary.totalGsCount));
+  if (needsPersist) {
+    st.status = ccFinalStatus(st);
+    await ccSave(st);
+    if (st.summary && st.summary.papers > 0) {
+      await syncCombinedProjection(settings, st);
+    }
+  }
+  await ccScheduleNext(st);
 }
 
 // ---------- Delayed first run ----------
+let lastUpdateCompletedAt = 0;
+
 async function delayedUpdateWithRetry() {
+  const scheduledAt = Date.now();
   await new Promise(r => setTimeout(r, 5000));
+  if (lastUpdateCompletedAt >= scheduledAt) return;
   const ok = await updateCitations();
-  if (!ok) {
+  if (!ok && lastUpdateCompletedAt < scheduledAt) {
     await new Promise(r => setTimeout(r, 15000));
-    await updateCitations();
+    if (lastUpdateCompletedAt < scheduledAt) await updateCitations();
   }
 }
 
@@ -1770,6 +1818,7 @@ async function ensureAlarm() {
 // ---------- Event listeners ----------
 chrome.runtime.onInstalled.addListener(async (details) => {
   await ensureStorageSchema();
+  await restoreBadgeFromStorage();
   await ensureAlarm();
   await ensureEndpointAlarm();
   await ccBoot();
@@ -1788,6 +1837,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
 
 chrome.runtime.onStartup.addListener(async () => {
   await ensureStorageSchema();
+  await restoreBadgeFromStorage();
   await ensureAlarm();
   await ensureEndpointAlarm();
   await ccBoot();
@@ -1829,6 +1879,16 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
     }
     if (changes.restoreInProgress) return;
     if (fetchSourceChanged(changes.settings)) {
+      if (after.source === 'combined' && ccConfigured(after)) {
+        // Immediately upgrade & project any cached crossCheck targets so the
+        // popup and badge reflect the combined count before network returns.
+        const st = await ccLoad(after);
+        if (st.summary && st.summary.papers > 0) {
+          st.status = ccFinalStatus(st);
+          await ccSave(st);
+          await syncCombinedProjection(after, st);
+        }
+      }
       updateCitations();
     }
   }

@@ -238,12 +238,14 @@ function renderCombinedBar(settings, stored) {
   const box = $('combinedBar');
   const on = getSource(settings) === 'combined' && !!(settings.scholarId && settings.semanticScholarId);
   box.classList.toggle('hidden', !on);
-  if (!on) return { calibrated: true, complete: true };
+  if (!on) return { calibrated: true, complete: true, union: null, papers: 0 };
 
   const key = `${settings.scholarId}|${settings.semanticScholarId}`;
   const cc = typeof CrossCheck !== 'undefined' ? CrossCheck.normalizeState(stored, key) : null;
-  const s = cc && cc.summary;
-  const status = cc ? CrossCheck.describeStatus(cc) : null;
+  const s = cc && cc.summary && Number.isFinite(cc.summary.totalGsCount)
+    ? cc.summary
+    : (cc && Object.keys(cc.targets || {}).length ? CrossCheck.summarize(cc) : null);
+  const status = cc ? CrossCheck.describeStatus({ ...cc, summary: s }) : null;
 
   const note = $('ccNote');
   const showNote = !!status && status.level !== 'ok';
@@ -257,7 +259,7 @@ function renderCombinedBar(settings, stored) {
     $('ccMeta').textContent = '待校准';
     $('ccSub').textContent = '等待拉取 Google Scholar 与 Semantic Scholar 数据…';
     $('ccDetails').classList.add('hidden');
-    return { calibrated: false, complete: false };
+    return { calibrated: false, complete: false, union: null, papers: 0 };
   }
 
   if (s.complete) {
@@ -301,16 +303,17 @@ function renderCombinedBar(settings, stored) {
     list.appendChild(li);
   }
   $('ccDetails').classList.toggle('hidden', s.rows.length === 0);
-  return { calibrated: !!s.calibrated, complete: !!s.complete };
+  return { calibrated: !!s.calibrated, complete: !!s.complete, union: s.union, papers: s.papers };
 }
 
 async function render() {
   const { settings } = await chrome.storage.local.get('settings');
   const state = await chrome.storage.local.get([
-    'citations', 'currentPapers', 'baselinePapers', 'baselineAt', 'lastUpdatedAt', 'lastError', 'citationHistory', 'crossCheck'
+    'citations', 'currentPapers', 'currentPapersKey', 'baselinePapers', 'baselineAt', 'lastUpdatedAt', 'lastError', 'citationHistory', 'crossCheck'
   ]);
 
   const source = getSource(settings);
+  const trackingKey = getTrackingKey(settings);
   const configured = !!settings && (
     (source === 'semanticscholar' && !!settings.semanticScholarId) ||
     (source === 'scholar' && !!settings.scholarId) ||
@@ -322,8 +325,13 @@ async function render() {
   if ($('totalLabel')) {
     $('totalLabel').textContent = source === 'combined' ? 'CiteBeat 综合引用' : '总引用';
   }
-  const lowerBound = source === 'combined' && state.citations && !combinedMeta.calibrated;
-  $('total').textContent = state.citations ? (lowerBound ? `≥ ${state.citations}` : state.citations) : '—';
+  const keyMatches = !state.currentPapersKey || !trackingKey || state.currentPapersKey === trackingKey;
+  let displayedTotal = state.citations || '';
+  if (source === 'combined' && !keyMatches) {
+    displayedTotal = combinedMeta.papers > 0 && combinedMeta.union != null ? String(combinedMeta.union) : '';
+  }
+  const lowerBound = source === 'combined' && displayedTotal && !combinedMeta.calibrated;
+  $('total').textContent = displayedTotal ? (lowerBound ? `≥ ${displayedTotal}` : displayedTotal) : '—';
   $('updatedAt').textContent = state.lastUpdatedAt ? `更新: ${fmtTime(state.lastUpdatedAt)}` : '尚未更新';
   $('baselineAt').textContent = state.baselineAt
     ? `本周期从 ${fmtTime(state.baselineAt)} 开始 · ${baselineModeLabel(settings)}`

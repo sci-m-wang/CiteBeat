@@ -395,6 +395,42 @@ let world, env;
   check('switching from combined to scholar clears crossCheckTick alarm', e.alarms.cleared.includes('crossCheckTick'));
 }
 
+// ---- 10b. Reload / v1 upgrade restores badge and recomputes v2 summary without undefined ----
+{
+  say('[10b] v1 -> v2 upgrade on boot & badge restore on reload');
+  const v1Store = {
+    settings: { source: 'combined', scholarId: 'U', semanticScholarId: '123', baselineMode: 'manual' },
+    citations: '907',
+    currentPapersKey: 'scholar:U',
+    crossCheck: {
+      version: 1,
+      key: 'U|123',
+      plannedAt: 100,
+      targets: {
+        a: { title: 'Alpha', gs: { id: 'g1', citesId: '11', count: 10 }, s2: { id: 's1', count: 7 } },
+        b: { title: 'S2 Only', gs: null, s2: { id: 's2', count: 5 } }
+      },
+      papers: {},
+      blocked: { gs: Date.now() + 3600000, s2: 0 },
+      status: { state: 'blocked', at: 100 },
+      summary: { union: 5, both: 0, gsOnly: 0, s2Only: 5, papers: 2, verifiedPapers: 1, complete: false }
+    }
+  };
+  const eBoot = await makeEnv(v1Store, async () => { throw new Error('no network expected on boot'); });
+  await eBoot.mod.restoreBadgeFromStorage();
+  check('restoreBadgeFromStorage immediately restores badge after reload', eBoot.badge.text === '907', `badge=${eBoot.badge.text}`);
+  await eBoot.mod.ccBoot();
+  check('ccBoot persists upgraded v2 summary with numeric totalGsCount & totalS2Count',
+    eBoot.store.crossCheck.version === 2
+    && eBoot.store.crossCheck.summary.totalGsCount === 10
+    && eBoot.store.crossCheck.summary.totalS2Count === 12
+    && eBoot.store.crossCheck.summary.dedupPapers === 1,
+    JSON.stringify(eBoot.store.crossCheck.summary));
+  check('ccBoot projects combined count (10 + 5 = 15) and updates badge & trackingKey',
+    eBoot.store.citations === '15' && eBoot.badge.text === '15' && eBoot.store.currentPapersKey === 'combined:U|123',
+    JSON.stringify({ c: eBoot.store.citations, b: eBoot.badge.text, k: eBoot.store.currentPapersKey }));
+}
+
 // ---- 11. Options DEFAULTS / save parity & packaging parity ----
 {
   say('[11] options parity and packaging parity');
