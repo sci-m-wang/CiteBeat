@@ -15,7 +15,12 @@ import { execFileSync } from 'child_process';
 import { fileURLToPath } from 'url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const OUT = path.join(ROOT, 'docs');
+const OUT = process.env.UI_OUT ? path.resolve(process.env.UI_OUT) : path.join(ROOT, 'docs');
+
+// Build the cross-check sample with the real module, so its numbers are
+// self-consistent by construction instead of hand-typed.
+const ccSrc = fs.readFileSync(path.join(ROOT, 'crosscheck.js'), 'utf8');
+const { CrossCheck } = await import('data:text/javascript;base64,' + Buffer.from(ccSrc + '\nexport { CrossCheck };').toString('base64'));
 
 function findChrome() {
   const candidates = [
@@ -29,6 +34,37 @@ function findChrome() {
   throw new Error('Chrome not found; add its path to findChrome().');
 }
 
+
+// partial models Scholar blocking part-way: two papers still unverified.
+function demoCrossCheck(partial) {
+  const key = 'dcqk_mMAAAAJ|2249764692';
+  const st = CrossCheck.newState(key);
+  const spec = [
+    // title, Scholar count, Semantic Scholar count, works listed by Scholar, by S2, shared
+    ['Towards Emotionally Intelligent Dialogue Systems for Mental Health Support', 214, 196, 205, 188, 150],
+    ['A Survey on Large Language Models for Psychological Counseling', 132, 118, 126, 112, 96],
+    ['Modeling Defense Mechanisms in Counseling Conversations', 96, 71, 90, 68, 52],
+    ['Retrieval-Augmented Generation for Low-Resource Domains', 74, 60, 70, 57, 41],
+    ['Cross-Lingual Transfer for Affective Computing', 55, 43, 52, 41, 30]
+  ];
+  const targets = {};
+  spec.forEach(([title, gc, sc], i) => {
+    targets['s:p' + i] = { title, gs: { id: 'U:p' + i, citesId: String(100 + i), count: gc, url: '#' }, s2: { id: 'p' + i, count: sc, url: '#' } };
+  });
+  CrossCheck.reconcile(st, targets, Date.now());
+  spec.forEach(([title, gc, sc, gl, sl, shared], i) => {
+    const pk = 's:p' + i;
+    const unverifiedGs = partial && i >= 3;
+    const gs = Array.from({ length: gl }, (_, k) => ({ title: 'Citing work ' + i + '-' + (k + 1), year: 2025 }));
+    const s2 = Array.from({ length: sl }, (_, k) => ({ title: 'Citing work ' + i + '-' + (gl - shared + k + 1), year: 2025 }));
+    CrossCheck.applyList(st, pk, 's2', s2, sc, Date.now());
+    if (!unverifiedGs) CrossCheck.applyList(st, pk, 'gs', gs, gc, Date.now());
+  });
+  st.blocked.gs = partial ? Date.now() + 90 * 60000 : 0;
+  st.status = { state: partial ? 'blocked' : 'idle', at: Date.now() };
+  st.summary = CrossCheck.summarize(st, Date.now());
+  return st;
+}
 // ---- Seeded state ----
 const now = Date.now();
 const day = 86400000;
@@ -56,7 +92,7 @@ const BASELINE = {
 
 const STATE = {
   settings: {
-    source: 'scholar', scholarId: 'dcqk_mMAAAAJ', semanticScholarId: '',
+    source: 'scholar', scholarId: 'dcqk_mMAAAAJ', semanticScholarId: '2249764692', crossCheckEnabled: true,
     periodMinutes: 30, baselineMode: 'weekly', baselineIntervalDays: 10,
     endpointEnabled: true, endpointMode: 'github', endpointUrl: '',
     endpointIntervalDays: 1, endpointAuthType: 'none',
@@ -73,6 +109,7 @@ const STATE = {
   baselineKey: KEY,
   lastUpdatedAt: now - 6 * 60000,
   lastError: '',
+  crossCheck: demoCrossCheck(process.env.CC_DEMO === 'partial'),
   citationHistory: [
     { ts: now - 28 * day, total: 498, trackingKey: KEY },
     { ts: now - 24 * day, total: 512, trackingKey: KEY },

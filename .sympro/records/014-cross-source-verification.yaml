@@ -1,0 +1,92 @@
+id: record-0014
+timestamp: 2026-11-30T03:43:16Z
+summary: >-
+  v0.3.6 adds optional cross-source citation verification. For each of the
+  user's papers, Semantic Scholar (the /citations API) and Google Scholar (the
+  "cited by" search pages) each list the works that cite it; the two lists are
+  merged on a normalised title, so {A,B,C} and {B,C,D,E} give {A,B,C,D,E}. The
+  headline figure is the sum of per-paper unions, matching how both sources
+  count a total. The first run lists everything; afterwards a paper is
+  re-listed only when its citation count on a source differs from the count at
+  the time that source's list was fetched, and only that source is re-fetched.
+  There is no separate "first run" state: a missing list is simply a count that
+  has not been verified. Pure logic (title identity, page parsing, pairing,
+  planning, summary) lives in crosscheck.js and is shared with the popup and
+  options pages; fetching, pacing, persistence and alarms live in background.js.
+  Work is done in one-shot-alarm batches (4 Semantic Scholar lists, 3 Scholar
+  pages with a 3.5-7s pause between them) so it survives the worker being
+  stopped, resumes a half-fetched Scholar list from a saved offset, and never
+  hammers a rate-limited site. A verification page backs Scholar off for 2h,
+  growing to 6h and 24h on consecutive blocks; an unreadable page or an empty
+  list for a paper that has citations cools it for 30 minutes; three failures of
+  one job park it for 6h. A block never erases previously verified data. The
+  feature is off by default and needs both author ids. While verification is
+  incomplete the union is shown as a lower bound and the shared / only-one-side
+  breakdown covers only papers checked on both sides, because counting an
+  unfetched list as "only on the other source" would be wrong. Titles are matched
+  on a Unicode-aware key so Korean, Russian, Chinese and Arabic titles do not
+  collapse into one. A missing crosscheck.js disables only this feature
+  (importScripts is wrapped). pack.sh and a new pack.ps1 both ship the file,
+  and a test fails if either forgets it.
+participation_mode:
+  - implementation
+  - feature
+  - testing
+participation_intensity: substantial
+autonomy_mode: human-directed
+artifacts:
+  - crosscheck.js
+  - background.js
+  - options/options.html
+  - options/options.js
+  - popup/popup.html
+  - popup/popup.js
+  - popup/popup.css
+  - pack.sh
+  - pack.ps1
+  - scripts/lib/harness.mjs
+  - scripts/test_crosscheck.mjs
+  - scripts/test_crosscheck_flow.mjs
+  - scripts/test_background.mjs
+  - scripts/render_ui.mjs
+  - README.md
+  - PRIVACY.md
+  - store/chrome/SUBMISSION.md
+  - store/edge/SUBMISSION.md
+  - manifest.json
+participants:
+  originators:
+    - wangm
+  reviewers:
+    - wangm
+  stewards:
+    - wangm
+  humans:
+    - wangm
+  agents:
+    - lumen
+provenance:
+  prompt_mode: summary
+  prompt_summary: >-
+    User asked for cross-validation of citations between Semantic Scholar and
+    Google Scholar so that the union of the two sources' citing works is
+    counted (S2 {A,B,C} and Scholar {B,C,D,E} give 5), with a full verification
+    the first time and only changed papers afterwards. User asked for
+    conservative version numbering.
+validation:
+  review_status: pending
+  validation_mode:
+    - automated_checks
+    - reproduction
+    - mutation_testing
+  checks:
+    - node scripts/test_crosscheck.mjs (97 checks, pure logic)
+    - node scripts/test_crosscheck_flow.mjs (97 checks, scheduling, pacing, resume, backoff, off-switch, settings parity, packaging)
+    - node scripts/test_background.mjs (38 checks, unchanged)
+    - injected-bug (mutation) checks, repeated until every non-equivalent mutant was caught: 12 distinct in crosscheck.js and 20 across background.js and options.js. Four gaps were found this way and closed with new tests (non-Latin title spelling, key reuse in the Scholar-first direction, planning from a partial refresh, the verified-only breakdown). Two equivalent mutants were removed as dead code instead of tested
+    - popup and options rendered with headless Chrome in complete and blocked-midway states
+  open_items:
+    - the Scholar cited-by page parser has NOT been checked against real markup; it was written from known structure and tested on synthetic pages only. A real fixture is needed
+    - not run in a real browser end to end; whether the extension's own fetch to /scholar?cites= is let through on the user's network is unknown
+    - while probing, one automated navigation to a cited-by page from the user's browser was answered with HTTP 429 and the unusual-traffic page, whereas the user reports opening such pages by hand works; the profile page loaded fine in the same session. So the extension may be treated like the automated visit rather than like the user
+    - num=20 on the cites page is assumed, but pagination follows the page's own next-offset links so it should not matter

@@ -39,6 +39,20 @@
     <div id="trendEmpty" class="empty">积累 2 次变化后显示趋势。</div>
   </section>
 
+  <section id="crossCheck" class="cross hidden">
+    <div class="trend-hdr">
+      <div>交叉验证 <span id="ccBadge" class="badge">—</span></div>
+      <div id="ccMeta" class="trend-meta"></div>
+    </div>
+    <div id="ccLine" class="cc-line"></div>
+    <div id="ccSub" class="cc-sub"></div>
+    <div id="ccNote" class="cc-note hidden"></div>
+    <details id="ccDetails" class="cc-details hidden">
+      <summary>各论文明细</summary>
+      <ul id="ccList" class="list"></ul>
+    </details>
+  </section>
+
   <section class="growth">
     <div class="growth-hdr">
       <div>本周期新增引用 <span id="growthTotal" class="badge">0</span></div>
@@ -53,6 +67,7 @@
 
   <div id="err" class="err hidden"></div>
 
+  <script src="../crosscheck.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

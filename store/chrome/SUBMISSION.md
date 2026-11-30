@@ -123,7 +123,10 @@ feature.
 ```
 Fetches the public Google Scholar profile page of the author ID the user
 entered, in order to read the total citation count, h-index, i10-index,
-and the per-paper citation list. Requests use credentials: 'include' so the
+and the per-paper citation list. If the user turns on the optional cross-source
+verification, it also reads the "cited by" list of each of the user's own papers
+(scholar.google.com/scholar?cites=...), paced to a few pages per minute and
+stopped for hours as soon as Scholar asks for verification. Requests use credentials: 'include' so the
 browser attaches the user's own existing scholar.google.com cookies, exactly
 as when the user visits the page. Without them Scholar treats the request
 like an anonymous private window and demands human verification. The
@@ -135,7 +138,8 @@ credentials: 'omit'.
 **Host: `https://api.semanticscholar.org/*`**
 ```
 Calls the official public Semantic Scholar Graph API for the author ID the
-user entered, to read citation counts and paper metadata. This is an
+user entered, to read citation counts and paper metadata and, if the user turns on
+cross-source verification, the list of works citing each of the user's papers. This is an
 alternative data source the user can select instead of Google Scholar.
 ```
 

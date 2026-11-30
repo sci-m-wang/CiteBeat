@@ -213,10 +213,74 @@ function computeGrowth(current, baseline) {
   return { positive, negative };
 }
 
+// The union of what both sources list as citing each paper. Hidden unless the
+// feature is on and both author ids are present.
+function renderCrossCheck(settings, stored) {
+  const box = $('crossCheck');
+  const on = settings && settings.crossCheckEnabled && settings.scholarId && settings.semanticScholarId;
+  box.classList.toggle('hidden', !on);
+  if (!on) return;
+
+  const key = `${settings.scholarId}|${settings.semanticScholarId}`;
+  const cc = typeof CrossCheck !== 'undefined' ? CrossCheck.normalizeState(stored, key) : null;
+  const s = cc && cc.summary;
+  const status = cc ? CrossCheck.describeStatus(cc) : null;
+
+  // Nothing to explain once it is done; the badge already says "已核对".
+  const note = $('ccNote');
+  const showNote = !!status && status.level !== 'ok';
+  note.classList.toggle('hidden', !showNote);
+  if (showNote) {
+    note.textContent = status.text;
+    note.className = 'cc-note ' + status.level;
+  }
+
+  if (!s || s.papers === 0) {
+    $('ccBadge').textContent = '—';
+    $('ccMeta').textContent = '';
+    $('ccLine').textContent = '';
+    $('ccSub').textContent = '';
+    $('ccDetails').classList.add('hidden');
+    return;
+  }
+
+  const partial = !s.complete;
+  $('ccBadge').textContent = (partial ? '≥ ' : '') + s.union;
+  $('ccMeta').textContent = s.complete ? '已核对' : `${s.verifiedPapers}/${s.papers} 篇`;
+  $('ccLine').innerHTML = partial
+    ? `并集至少 <b>${s.union}</b> 篇施引文献（还有论文没核对完）`
+    : `并集 <b>${s.union}</b> 篇施引文献 · 两端共有 ${s.both}`;
+  // Only papers checked on both sides can be compared; see summarize().
+  $('ccSub').textContent = s.verifiedPapers === 0
+    ? ''
+    : `${partial ? `已核对的 ${s.verifiedPapers} 篇中：共有 ${s.both} · ` : ''}`
+      + `仅 Scholar ${s.gsOnly} · 仅 Semantic Scholar ${s.s2Only} · `
+      + `Scholar 列表 ${s.gsList}/计数 ${s.gsCount} · Semantic Scholar 列表 ${s.s2List}/计数 ${s.s2Count}`;
+
+  const list = $('ccList');
+  list.innerHTML = '';
+  for (const r of s.rows) {
+    const li = document.createElement('li');
+    li.className = 'item';
+    const t = document.createElement('span');
+    t.className = 't';
+    t.textContent = r.title + (r.verified ? '' : '  · 待核对');
+    const d = document.createElement('div');
+    d.className = 'd';
+    d.textContent = '∪ ' + r.union;
+    const c = document.createElement('div');
+    c.className = 'c';
+    c.textContent = `S ${r.gsList == null ? '—' : r.gsList} · SS ${r.s2List == null ? '—' : r.s2List} · 共有 ${r.both}`;
+    li.append(t, d, c);
+    list.appendChild(li);
+  }
+  $('ccDetails').classList.toggle('hidden', s.rows.length === 0);
+}
+
 async function render() {
   const { settings } = await chrome.storage.local.get('settings');
   const state = await chrome.storage.local.get([
-    'citations', 'currentPapers', 'baselinePapers', 'baselineAt', 'lastUpdatedAt', 'lastError', 'citationHistory'
+    'citations', 'currentPapers', 'baselinePapers', 'baselineAt', 'lastUpdatedAt', 'lastError', 'citationHistory', 'crossCheck'
   ]);
 
   const configured = settings && (
@@ -232,6 +296,7 @@ async function render() {
     ? `本周期从 ${fmtTime(state.baselineAt)} 开始 · ${baselineModeLabel(settings)}`
     : '';
   renderTrend(settings, state.citationHistory);
+  renderCrossCheck(settings, state.crossCheck);
 
   if (!configured) {
     $('err').innerHTML = '还未配置作者 ID。<a href="#" id="goOpt">点此前往设置</a>';

@@ -100,6 +100,30 @@
 
   <hr>
 
+  <h2>引用交叉验证（可选）</h2>
+  <div class="row">
+    <label class="inline"><input id="crossCheckEnabled" type="checkbox"> 启用 Google Scholar × Semantic Scholar 交叉验证</label>
+    <div class="hint">
+      两个来源各自列出“引用了你论文的作品”，扩展把它们按标题合并去重，得到并集。
+      例如 Semantic Scholar 有 A、B、C，Scholar 有 B、C、D、E，合起来是 A、B、C、D、E 共 5 篇。
+      需要<b>同时填写</b>上面两个作者 ID。
+    </div>
+    <div class="hint">
+      <b>首次</b>会逐篇抓取全部引用列表；Scholar 一侧很慢，会在后台每分钟处理一小批，几十分钟内完成。
+      <b>之后</b>只重新抓引用数有变化的论文。默认关闭，因为它会向 Scholar 发出比普通刷新多得多的请求；
+      一旦被要求人机验证，会自动停下并等待数小时后再试。
+    </div>
+  </div>
+  <div class="row">
+    <div class="button-row">
+      <button id="ccRun" type="button" class="secondary">立即检查变化</button>
+      <button id="ccReset" type="button" class="secondary">重新全量验证</button>
+    </div>
+    <div id="ccStatus" class="hint"></div>
+  </div>
+
+  <hr>
+
   <h2>主页数据上报（可选）</h2>
   <div class="row">
     <label class="inline"><input id="endpointEnabled" type="checkbox"> 启用上报</label>
@@ -216,6 +240,7 @@
     <span id="status" class="status"></span>
   </div>
 
+  <script src="../crosscheck.js"></script>
   <script src="options.js"></script>
 </body>
 </html>

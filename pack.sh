@@ -15,6 +15,7 @@ mkdir -p "$OUT_DIR"
 # Files/folders that belong to the extension
 cp manifest.json    "$OUT_DIR/"
 cp background.js    "$OUT_DIR/"
+cp crosscheck.js    "$OUT_DIR/"
 cp -R icons         "$OUT_DIR/"
 cp -R popup         "$OUT_DIR/"
 cp -R options       "$OUT_DIR/"

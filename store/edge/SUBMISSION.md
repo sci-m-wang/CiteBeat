@@ -152,6 +152,11 @@ The extension:
     The extension cannot read, store or forward these cookies. Requests
     to Semantic Scholar and to the optional reporting target never carry
     cookies.
+  - An optional, off-by-default cross-source verification feature also reads
+    the "cited by" list of the user's own papers from the same two hosts
+    (scholar.google.com/scholar?cites=..., api.semanticscholar.org/.../citations),
+    a few pages per minute, and stops for hours if Scholar asks for verification.
+    No new host or permission is involved.
 
 About the broad optional_host_permissions ("https://*/*", "http://*/*"):
 

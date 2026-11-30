@@ -20,7 +20,9 @@ const DEFAULT_SETTINGS = {
   githubRepo: '',
   githubBranch: 'main',
   githubPath: 'data/citations.json',
-  githubCommitMessage: 'chore(citebeat): update citation snapshot'
+  githubCommitMessage: 'chore(citebeat): update citation snapshot',
+  // --- Optional cross-source verification (Scholar x Semantic Scholar) ---
+  crossCheckEnabled: false    // off by default: it makes many extra requests
 };
 
 const HISTORY_LIMIT = 1000;
@@ -44,6 +46,35 @@ const ENDPOINT_CHECK_MINUTES = 60;
 const GITHUB_API = 'https://api.github.com';
 const GITHUB_ORIGIN_PATTERN = 'https://api.github.com/*';
 const GITHUB_API_VERSION = '2022-11-28';
+
+// --- Cross-source verification (the pure logic is in crosscheck.js) ---
+// A missing file must not take the whole worker down with it, so a failed load
+// only disables this one feature.
+try {
+  importScripts('crosscheck.js');
+} catch (err) {
+  console.error('[crosscheck] module failed to load; feature disabled:', err);
+}
+const CC_STORAGE_KEY = 'crossCheck';
+const CC_ALARM = 'crossCheckTick';
+const CC_S2_JOBS_PER_TICK = 4;                 // Semantic Scholar is an API: cheap
+const CC_GS_PAGES_PER_TICK = 3;                // Scholar search pages: expensive
+const CC_GS_PAGE_SIZE = 20;
+const CC_GS_PAGE_DELAY_MS = [3500, 7000];      // pause between Scholar pages
+const CC_S2_DELAY_MS = 1500;
+const CC_TICK_GAP_MS = 60 * 1000;
+const CC_GS_BACKOFF_HOURS = [2, 6, 24];        // grows with each consecutive block
+// A page we cannot read, or an empty list for a paper that has citations, looks
+// like a block in disguise or a markup change. Either way, asking again for the
+// next paper straight away is pointless, so cool Scholar down briefly. Unlike a
+// real block this does not escalate.
+const CC_GS_ODD_PAGE_COOLDOWN_MS = 30 * 60 * 1000;
+const CC_S2_BACKOFF_MS = 10 * 60 * 1000;
+const CC_GS_SEEN_TTL_MS = 6 * 60 * 60 * 1000;  // reuse Scholar counts this long
+const CC_S2_SEEN_TTL_MS = 10 * 60 * 1000;
+const CC_MAX_FAILURES = 3;
+const CC_FAILURE_PARK_MS = 6 * 60 * 60 * 1000;
+let ccRunning = false;
 
 // ---------- Storage helpers ----------
 async function ensureStorageSchema() {
@@ -252,10 +283,16 @@ function parseScholarRows(html, papers) {
     const citations = /^\d+$/.test(citeText) ? parseInt(citeText, 10) : 0;
     const idMatch = href.match(/citation_for_view=([^&]+)/);
     const id = idMatch ? idMatch[1] : href;
+    // The count is a link to the "cited by" list. Attribute order is not
+    // guaranteed, and zero-citation rows carry an empty href="".
+    const citeTag = row.match(/<a\b[^>]*\bclass="gsc_a_ac[^"]*"[^>]*>/i);
+    const citeHref = citeTag && citeTag[0].match(/\bhref="([^"]*)"/i);
+    const citesMatch = citeHref && decodeHtml(citeHref[1]).match(/[?&]cites=([\d,]+)/);
     papers[id] = {
       id,
       title,
       citations,
+      citesId: citesMatch ? citesMatch[1] : '',
       url: href.startsWith('http') ? href : `https://scholar.google.com${href}`
     };
   }
@@ -527,7 +564,7 @@ function maybeAppendHistory(history, entry) {
 }
 
 // ---------- Core update ----------
-async function updateCitations() {
+async function updateCitations(opts = {}) {
   await ensureStorageSchema();
   const settings = await getSettings();
   const trackingKey = getTrackingKey(settings);
@@ -669,6 +706,15 @@ async function updateCitations() {
     maybeReportSnapshot({ reason: 'scheduled' }).catch(err => {
       console.warn('[endpoint] scheduled report failed:', err);
     });
+    // Cross-verification is opt-in as well, and likewise must never turn a
+    // successful refresh into a failure. A list that looked partial is not a
+    // sound basis for deciding which papers changed.
+    if (paperCount > 0 && !suspiciousPaperList && ccConfigured(settings)) {
+      const force = !!opts.crossCheckForce;
+      ccAfterRefresh(settings, result, { force })
+        .then(() => ccTick({ force }))
+        .catch(err => console.warn('[crosscheck] planning failed:', err));
+    }
     return true;
   } catch (err) {
     console.error('[citations] failed:', err);
@@ -1097,6 +1143,328 @@ async function ensureEndpointAlarm() {
   chrome.alarms.create(ENDPOINT_CHECK_ALARM, { periodInMinutes: ENDPOINT_CHECK_MINUTES });
 }
 
+// ---------- Cross-source citation verification ----------
+// crosscheck.js holds the pure logic (parsing, matching, planning). This part
+// fetches, paces, persists and schedules. Work is done in small batches from a
+// one-shot alarm rather than one long loop, so it survives the service worker
+// being stopped and never hammers a rate-limited site.
+
+class CcBlocked extends Error {
+  constructor(src, message) { super(message); this.src = src; }
+}
+
+function ccAvailable() { return typeof CrossCheck !== 'undefined'; }
+function ccConfigured(settings) {
+  return ccAvailable() && !!settings.crossCheckEnabled && !!settings.scholarId && !!settings.semanticScholarId;
+}
+function ccKey(settings) { return `${settings.scholarId}|${settings.semanticScholarId}`; }
+function ccSleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+function ccJitter(range) { return range[0] + Math.floor(Math.random() * (range[1] - range[0])); }
+function ccFailKey(job) { return `${job.pk}|${job.src}`; }
+
+// Planning and ticking both read-modify-write the same stored state, so they
+// must not interleave.
+let ccQueue = Promise.resolve();
+function ccExclusive(fn) {
+  const run = ccQueue.then(fn, fn);
+  ccQueue = run.catch(() => {});
+  return run;
+}
+
+async function ccLoad(settings) {
+  const stored = await chrome.storage.local.get(CC_STORAGE_KEY);
+  return CrossCheck.normalizeState(stored[CC_STORAGE_KEY], ccKey(settings));
+}
+async function ccSave(st) {
+  st.summary = CrossCheck.summarize(st, Date.now());
+  await chrome.storage.local.set({ [CC_STORAGE_KEY]: st });
+}
+
+function ccSlimPapers(papers) {
+  const out = {};
+  for (const [id, p] of Object.entries(papers || {})) {
+    out[id] = { id: p.id || id, title: p.title, citations: p.citations || 0, citesId: p.citesId || '', url: p.url || '' };
+  }
+  return out;
+}
+
+// When did a job last become allowed to run? Blocks and repeated failures both
+// push it into the future.
+function ccJobReadyAt(st, job) {
+  const f = st.failures[ccFailKey(job)];
+  const parked = f && f.n >= CC_MAX_FAILURES ? f.at + CC_FAILURE_PARK_MS : 0;
+  return Math.max(st.blocked[job.src] || 0, parked);
+}
+
+function ccNoteFailure(st, job, err) {
+  const k = ccFailKey(job);
+  const prev = st.failures[k] || { n: 0 };
+  const msg = String(err && err.message || err).slice(0, 200);
+  st.failures[k] = { n: prev.n + 1, at: Date.now(), msg };
+  st.lastError = msg;
+}
+
+function ccApplyBlock(st, src) {
+  st.blockStreak[src] = (st.blockStreak[src] || 0) + 1;
+  const ms = src === 'gs'
+    ? CC_GS_BACKOFF_HOURS[Math.min(st.blockStreak.gs - 1, CC_GS_BACKOFF_HOURS.length - 1)] * 3600 * 1000
+    : CC_S2_BACKOFF_MS;
+  st.blocked[src] = Date.now() + ms;
+}
+
+function ccCooldown(st, src, ms) {
+  st.blocked[src] = Math.max(st.blocked[src] || 0, Date.now() + ms);
+}
+
+function ccFinalStatus(st) {
+  const now = Date.now();
+  const sum = CrossCheck.summarize(st, now);
+  if (sum.complete) return { state: 'idle', at: now };
+  const jobs = CrossCheck.pendingJobs(st);
+  if (jobs.length && jobs.every(j => ccJobReadyAt(st, j) > now)) {
+    const blockedOnly = jobs.every(j => st.blocked[j.src] > now);
+    return { state: blockedOnly ? 'blocked' : 'error', at: now };
+  }
+  if (jobs.length) return { state: 'running', at: now };
+  if (sum.missingLinks) return { state: 'waiting', at: now };
+  return { state: 'idle', at: now };
+}
+
+// --- fetchers ---
+async function ccFetchS2Citations(paperId) {
+  const items = [];
+  let offset = 0;
+  for (let guard = 0; guard < 12; guard++) {
+    const url = `https://api.semanticscholar.org/graph/v1/paper/${encodeURIComponent(paperId)}/citations`
+      + `?fields=title,year&limit=1000&offset=${offset}`;
+    const res = await requestOnce(url, { credentials: 'omit' }, 45000);
+    if (res.status === 429) throw new CcBlocked('s2', 'Semantic Scholar 限流（HTTP 429）');
+    if (!res.ok) throw new Error(`Semantic Scholar 引用列表 HTTP ${res.status}`);
+    let json;
+    try { json = JSON.parse(res.body); } catch (_) { throw new Error('Semantic Scholar 返回的不是 JSON'); }
+    const page = CrossCheck.parseS2Citations(json);
+    items.push(...page.items);
+    if (page.next == null || page.next <= offset) break;
+    offset = page.next;
+  }
+  return items;
+}
+
+async function ccFetchGsPage(citesId, start) {
+  const url = `https://scholar.google.com/scholar?oi=bibs&hl=en&cites=${citesId}`
+    + `&num=${CC_GS_PAGE_SIZE}&start=${start}`;
+  let res;
+  try {
+    res = await requestOnce(url, SCHOLAR_FETCH_INIT, 30000);
+  } catch (err) {
+    // A redirect to the verification page leaves google.com, which the
+    // extension has no permission for, so fetch fails outright instead of
+    // returning the 429. Offline is the only other plausible cause.
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) throw err;
+    throw new CcBlocked('gs', `Scholar 引用列表无法读取，可能被重定向到人机验证页（${err.message}）`);
+  }
+  if (res.status === 429 || res.status === 503) throw new CcBlocked('gs', `Google Scholar 限流（HTTP ${res.status}）`);
+  const parsed = CrossCheck.parseCitesPage(res.body, start);
+  if (parsed.kind === 'blocked') throw new CcBlocked('gs', 'Google Scholar 要求人机验证');
+  if (!res.ok) throw new Error(`Google Scholar 引用列表 HTTP ${res.status}`);
+  return parsed;
+}
+
+// --- planning ---
+async function ccGatherCounts(settings, st, result, force) {
+  const now = Date.now();
+  let gsPapers;
+  let s2Papers;
+  if (settings.source === 'scholar') {
+    gsPapers = result.papers;
+    st.gsSeen = ccSlimPapers(gsPapers);
+    st.gsSeenAt = now;
+    if (!force && st.s2Seen && now - st.s2SeenAt < CC_S2_SEEN_TTL_MS) {
+      s2Papers = st.s2Seen;
+    } else {
+      s2Papers = (await fetchSemanticScholar(settings.semanticScholarId)).papers;
+      st.s2Seen = ccSlimPapers(s2Papers);
+      st.s2SeenAt = now;
+    }
+  } else {
+    s2Papers = result.papers;
+    st.s2Seen = ccSlimPapers(s2Papers);
+    st.s2SeenAt = now;
+    if (!force && st.gsSeen && now - st.gsSeenAt < CC_GS_SEEN_TTL_MS) {
+      gsPapers = st.gsSeen;
+    } else {
+      try {
+        gsPapers = (await fetchScholar(settings.scholarId)).papers;
+        st.gsSeen = ccSlimPapers(gsPapers);
+        st.gsSeenAt = now;
+      } catch (err) {
+        if (!st.gsSeen) throw err;      // nothing older to fall back on
+        gsPapers = st.gsSeen;
+      }
+    }
+  }
+  return { gsPapers, s2Papers };
+}
+
+function ccAfterRefresh(settings, result, opts) {
+  return ccExclusive(async () => {
+    if (!ccConfigured(settings)) return;
+    const force = !!(opts && opts.force);
+    const st = await ccLoad(settings);
+    try {
+      const { gsPapers, s2Papers } = await ccGatherCounts(settings, st, result, force);
+      const pairs = CrossCheck.pairPapers(gsPapers, s2Papers);
+      CrossCheck.reconcile(st, CrossCheck.buildTargets(pairs, st.targets), Date.now());
+      st.lastError = '';
+    } catch (err) {
+      st.lastError = `无法读取两个来源的论文列表：${err && err.message || err}`;
+    }
+    st.status = ccFinalStatus(st);
+    await ccSave(st);
+    await ccScheduleNext(st);
+  });
+}
+
+async function ccScheduleNext(st) {
+  const jobs = CrossCheck.pendingJobs(st);
+  if (!jobs.length) { await chrome.alarms.clear(CC_ALARM); return; }
+  const now = Date.now();
+  let when = Infinity;
+  for (const j of jobs) when = Math.min(when, Math.max(ccJobReadyAt(st, j), now + CC_TICK_GAP_MS));
+  chrome.alarms.create(CC_ALARM, { when });
+}
+
+// --- doing the work ---
+async function ccRunS2Job(st, job) {
+  try {
+    const items = await ccFetchS2Citations(st.targets[job.pk].s2.id);
+    CrossCheck.applyList(st, job.pk, 's2', items, job.count, Date.now());
+    delete st.failures[ccFailKey(job)];
+    st.blockStreak.s2 = 0;
+    await ccSave(st);
+    await ccSleep(CC_S2_DELAY_MS);
+  } catch (err) {
+    // A block sets st.blocked.s2, which keeps every later S2 job from running.
+    if (err instanceof CcBlocked) ccApplyBlock(st, 's2');
+    else ccNoteFailure(st, job, err);
+  }
+}
+
+// Where the next page of a Scholar list starts, or null when it has ended.
+function ccNextStart(page, cur) {
+  if (page.items.length === 0) return null;
+  let next = page.nextStart;
+  if (next == null && cur.total != null) {
+    // No pager link was found; fall back to counting what was served.
+    const advanced = cur.start + page.items.length;
+    if (advanced < Math.min(cur.total, CrossCheck.GS_RESULT_CAP)) next = advanced;
+  }
+  if (next == null || next <= cur.start || next >= CrossCheck.GS_RESULT_CAP) return null;
+  return next;
+}
+
+// Fetch as many pages of one Scholar list as the budget allows, remembering
+// where it stopped. Returns the unused budget; every failure path returns 0 and
+// has already set a block, cooldown or failure count that gates later jobs.
+async function ccRunGsJob(st, job, budget) {
+  const citesId = st.targets[job.pk].gs.citesId;
+  let cur = st.cursor;
+  if (!(cur && cur.pk === job.pk && cur.count === job.count && cur.citesId === citesId)) {
+    cur = { pk: job.pk, count: job.count, citesId, start: 0, total: null, items: [] };
+  }
+  while (budget > 0) {
+    // The alarm already spaces batches apart; only pause between pages of one batch.
+    if (budget < CC_GS_PAGES_PER_TICK) await ccSleep(ccJitter(CC_GS_PAGE_DELAY_MS));
+    budget--;
+
+    let page;
+    try {
+      page = await ccFetchGsPage(citesId, cur.start);
+    } catch (err) {
+      st.cursor = cur;
+      if (err instanceof CcBlocked) ccApplyBlock(st, 'gs'); else ccNoteFailure(st, job, err);
+      return 0;
+    }
+    if (page.kind === 'unknown') {
+      st.cursor = cur;
+      ccNoteFailure(st, job, new Error('Google Scholar 返回了无法识别的页面（页面结构可能已变化）'));
+      ccCooldown(st, 'gs', CC_GS_ODD_PAGE_COOLDOWN_MS);
+      return 0;
+    }
+
+    let fresh = [];
+    if (page.kind === 'results') {
+      const seen = new Set(cur.items.map(i => CrossCheck.citeKey(i.title)));
+      fresh = page.items.filter(i => !seen.has(CrossCheck.citeKey(i.title)));
+      cur.items.push(...fresh.map(i => ({ title: i.title, year: i.year })));
+      if (cur.total == null) cur.total = page.total;
+    }
+    // A page that adds nothing new means the list has ended (or is repeating).
+    const next = fresh.length ? ccNextStart(page, cur) : null;
+    if (next != null) {
+      cur.start = next;
+      st.cursor = cur;
+      await ccSave(st);
+      continue;
+    }
+
+    if (cur.items.length === 0) {
+      st.cursor = null;
+      ccNoteFailure(st, job, new Error('Google Scholar 返回了空的引用列表'));
+      ccCooldown(st, 'gs', CC_GS_ODD_PAGE_COOLDOWN_MS);
+      return 0;
+    }
+    CrossCheck.applyList(st, job.pk, 'gs', cur.items, job.count, Date.now());
+    st.cursor = null;
+    delete st.failures[ccFailKey(job)];
+    st.blockStreak.gs = 0;
+    await ccSave(st);
+    return budget;
+  }
+  st.cursor = cur;
+  await ccSave(st);
+  return 0;
+}
+
+function ccTick(opts) {
+  return ccExclusive(async () => {
+    const force = !!(opts && opts.force);
+    const settings = await getSettings();
+    if (!ccConfigured(settings)) { await chrome.alarms.clear(CC_ALARM); return; }
+    const st = await ccLoad(settings);
+    const t0 = Date.now();
+    // Several triggers (alarm, refresh, button) can land together; one batch per gap.
+    if (!force && t0 - (st.lastTickAt || 0) < CC_TICK_GAP_MS - 5000) { await ccScheduleNext(st); return; }
+    if (force) { st.blocked = { gs: 0, s2: 0 }; st.failures = {}; }
+    st.lastTickAt = t0;
+
+    let s2Budget = CC_S2_JOBS_PER_TICK;
+    let gsBudget = CC_GS_PAGES_PER_TICK;
+    for (const job of CrossCheck.pendingJobs(st)) {
+      // Re-checked per job: a block earlier in this very batch moves the date.
+      if (ccJobReadyAt(st, job) > Date.now()) continue;
+      if (job.src === 's2') {
+        if (s2Budget <= 0) continue;
+        s2Budget--;
+        await ccRunS2Job(st, job);
+      } else {
+        if (gsBudget <= 0) continue;
+        gsBudget = await ccRunGsJob(st, job, gsBudget);
+      }
+    }
+    st.status = ccFinalStatus(st);
+    await ccSave(st);
+    await ccScheduleNext(st);
+  });
+}
+
+async function ccBoot() {
+  if (!ccAvailable()) return;
+  const settings = await getSettings();
+  if (!ccConfigured(settings)) return;
+  await ccScheduleNext(await ccLoad(settings));
+}
+
 // ---------- Delayed first run ----------
 async function delayedUpdateWithRetry() {
   await new Promise(r => setTimeout(r, 5000));
@@ -1119,6 +1487,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
   await ensureStorageSchema();
   await ensureAlarm();
   await ensureEndpointAlarm();
+  await ccBoot();
   // First-time install with no ID: open options page so user can configure.
   if (details && details.reason === 'install') {
     const s = await getSettings();
@@ -1136,11 +1505,15 @@ chrome.runtime.onStartup.addListener(async () => {
   await ensureStorageSchema();
   await ensureAlarm();
   await ensureEndpointAlarm();
+  await ccBoot();
   delayedUpdateWithRetry();
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === 'periodicUpdate') updateCitations();
+  if (alarm.name === CC_ALARM && ccAvailable()) {
+    ccTick().catch(err => console.warn('[crosscheck] tick failed:', err));
+  }
   if (alarm.name === ENDPOINT_CHECK_ALARM) {
     maybeReportSnapshot({ reason: 'alarm' }).catch(err => {
       console.warn('[endpoint] alarm report failed:', err);
@@ -1157,6 +1530,11 @@ function fetchSourceChanged(change) {
   const after = (change && change.newValue) || {};
   return FETCH_SETTING_KEYS.some(k => before[k] !== after[k]);
 }
+function crossCheckToggled(change) {
+  const before = (change && change.oldValue) || {};
+  const after = (change && change.newValue) || {};
+  return !!before.crossCheckEnabled !== !!after.crossCheckEnabled;
+}
 
 // React to settings changes: re-arm the alarms, and re-sync only when the
 // data source itself changed.
@@ -1166,7 +1544,13 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
     await ensureAlarm();
     await ensureEndpointAlarm();
     if (changes.restoreInProgress) return;
-    if (fetchSourceChanged(changes.settings)) updateCitations();
+    if (fetchSourceChanged(changes.settings)) {
+      updateCitations();
+    } else if (crossCheckToggled(changes.settings)) {
+      const on = !!(changes.settings.newValue && changes.settings.newValue.crossCheckEnabled);
+      if (on) updateCitations({ crossCheckForce: true });
+      else chrome.alarms.clear(CC_ALARM);
+    }
   }
 });
 
@@ -1204,6 +1588,33 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       } else if (msg?.type === 'sendSnapshot') {
         const res = await maybeReportSnapshot({ reason: msg.reason || 'manual', force: true });
         sendResponse({ ok: true, ...res });
+      } else if (msg?.type === 'crossCheckRun') {
+        // Refresh first so the plan is built from current counts. If the
+        // refresh itself fails (say Scholar is blocking), still work from the
+        // last known plan rather than doing nothing.
+        const ok = await updateCitations({ crossCheckForce: true });
+        if (!ok) ccTick({ force: true }).catch(err => console.warn('[crosscheck] run failed:', err));
+        sendResponse({ ok });
+      } else if (msg?.type === 'crossCheckReset') {
+        const settings = await getSettings();
+        if (!ccConfigured(settings)) {
+          sendResponse({ ok: false, error: '请先启用交叉验证，并填写两个来源的作者 ID' });
+          return;
+        }
+        await ccExclusive(async () => {
+          const st = await ccLoad(settings);
+          st.papers = {};
+          st.cursor = null;
+          st.blocked = { gs: 0, s2: 0 };
+          st.blockStreak = { gs: 0, s2: 0 };
+          st.failures = {};
+          st.lastError = '';
+          st.status = { state: 'running', at: Date.now() };
+          await ccSave(st);
+        });
+        const ok = await updateCitations({ crossCheckForce: true });
+        if (!ok) ccTick({ force: true }).catch(err => console.warn('[crosscheck] reset failed:', err));
+        sendResponse({ ok });
       } else {
         sendResponse({ ok: false, error: 'unknown message' });
       }

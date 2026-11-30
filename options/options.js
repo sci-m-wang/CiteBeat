@@ -14,7 +14,8 @@ const DEFAULTS = {
   githubRepo: '',
   githubBranch: 'main',
   githubPath: 'data/citations.json',
-  githubCommitMessage: 'chore(citebeat): update citation snapshot'
+  githubCommitMessage: 'chore(citebeat): update citation snapshot',
+  crossCheckEnabled: false
 };
 
 const GITHUB_ORIGIN_PATTERN = 'https://api.github.com/*';
@@ -35,6 +36,7 @@ const BACKUP_DATA_KEYS = [
   'baselineKey',
   'lastBaselineReset',
   'citationHistory',
+  'crossCheck',
   'lastUpdatedAt'
 ];
 
@@ -59,6 +61,8 @@ async function load() {
   updateBaselineIntervalVisibility();
 
   $('endpointEnabled').checked = !!s.endpointEnabled;
+  $('crossCheckEnabled').checked = !!s.crossCheckEnabled;
+  await renderCrossCheckStatus();
   const endpointMode = s.endpointMode === 'github' ? 'github' : 'generic';
   document.querySelectorAll('input[name=endpointMode]').forEach(el => {
     el.checked = (el.value === endpointMode);
@@ -428,6 +432,7 @@ $('save').addEventListener('click', async () => {
       periodMinutes,
       baselineMode,
       baselineIntervalDays,
+      crossCheckEnabled: $('crossCheckEnabled').checked,
       ...endpointValues
     },
     ...readCredentialPatch(endpointValues.endpointMode)
@@ -488,6 +493,50 @@ $('previewSnapshot').addEventListener('click', async () => {
     pre.classList.add('hidden');
     setEndpointStatus('预览失败: ' + (e && e.message || e), 'err');
   }
+});
+
+// ---- cross-source verification ----
+function setCcMessage(text, isErr = false) {
+  const el = $('ccStatus');
+  el.textContent = text;
+  el.className = 'hint' + (isErr ? ' err' : '');
+}
+
+async function renderCrossCheckStatus() {
+  const { settings, crossCheck } = await chrome.storage.local.get(['settings', 'crossCheck']);
+  const s = { ...DEFAULTS, ...(settings || {}) };
+  const el = $('ccStatus');
+  if (!s.crossCheckEnabled) { setCcMessage('未启用'); return; }
+  if (!s.scholarId || !s.semanticScholarId) { setCcMessage('需要同时填写两个来源的作者 ID', true); return; }
+  if (typeof CrossCheck === 'undefined') { setCcMessage('交叉验证模块未能加载', true); return; }
+  const st = CrossCheck.normalizeState(crossCheck, `${s.scholarId}|${s.semanticScholarId}`);
+  const d = CrossCheck.describeStatus(st);
+  const tail = st.summary && st.summary.papers ? ` · 并集 ${st.summary.union} 篇` : '';
+  el.textContent = d.text + tail;
+  el.className = 'hint' + (d.level === 'error' || d.level === 'warn' ? ' err' : d.level === 'ok' ? ' ok' : '');
+}
+
+async function runCrossCheck(type, busy) {
+  const { settings } = await chrome.storage.local.get('settings');
+  if (!settings || !settings.crossCheckEnabled) { setCcMessage('请先勾选并点“保存”', true); return; }
+  if (type === 'crossCheckReset' && !confirm('清空已核对的结果并重新全量验证？会再次逐篇抓取全部引用列表。')) return;
+  setCcMessage(busy);
+  try {
+    const res = await chrome.runtime.sendMessage({ type });
+    if (res && res.ok === false && res.error) setCcMessage(res.error, true);
+    else if (res && res.ok === false) setCcMessage('刷新失败，将用上次的论文列表继续核对', true);
+  } catch (e) {
+    setCcMessage('失败: ' + (e && e.message || e), true);
+  }
+  // The background keeps working after this returns; the storage listener below
+  // keeps the line up to date.
+  await renderCrossCheckStatus();
+}
+
+$('ccRun').addEventListener('click', () => runCrossCheck('crossCheckRun', '正在检查…'));
+$('ccReset').addEventListener('click', () => runCrossCheck('crossCheckReset', '正在重新验证…'));
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && (changes.crossCheck || changes.settings)) renderCrossCheckStatus();
 });
 
 $('clearSecret').addEventListener('click', async () => {
