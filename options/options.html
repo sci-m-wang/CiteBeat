@@ -48,6 +48,15 @@
     .hint a { color: #1e4fc2; text-decoration: none; }
     .hint a:hover { text-decoration: underline; }
     .hint .sep { color: #bbb; margin: 0 6px; }
+    .panel {
+      margin: 6px 0 16px; padding: 12px 14px;
+      background: #f6f8fe; border: 1px solid #dbe4ff; border-radius: 8px;
+    }
+    .panel .panel-title { font-weight: 600; color: #1e4fc2; margin-bottom: 6px; font-size: 13px; }
+    .panel .hint { color: #555; font-size: 12px; margin-top: 4px; line-height: 1.55; }
+    .panel .hint.ok { color: #0a7a2f; }
+    .panel .hint.err { color: #b00020; }
+    .panel .button-row { margin-top: 10px; }
   </style>
 </head>
 <body>
@@ -59,10 +68,12 @@
 
   <div class="row">
     <label>引用数据来源</label>
-    <div class="radio-group">
+    <div class="radio-group wrap">
       <label><input type="radio" name="source" value="scholar"> Google Scholar</label>
       <label><input type="radio" name="source" value="semanticscholar"> Semantic Scholar</label>
+      <label><input type="radio" name="source" value="combined"> CiteBeat 综合（GS ∪ S2 去重）</label>
     </div>
+    <div class="hint">“CiteBeat 综合”架在两个来源之上，按论文逐篇去重合并施引文献，得到更全面的综合引用数；需要同时填写下面两个作者 ID。</div>
   </div>
 
   <div class="row">
@@ -75,6 +86,21 @@
     <label for="semanticScholarId">Semantic Scholar author id</label>
     <input id="semanticScholarId" type="text" placeholder="例如 2117567493">
     <div class="hint">从 <code>semanticscholar.org/author/NAME/ID</code> 链接末尾的数字 ID 获取。</div>
+  </div>
+
+  <div id="combinedPanel" class="panel hidden">
+    <div class="panel-title">CiteBeat 综合去重校准</div>
+    <div class="hint">
+      <b>首次使用</b>会先即时给出保底综合数（单源论文直接计入，双源论文先取两边较大值），再在后台小批量建立本地引文底账。
+    </div>
+    <div class="hint">
+      <b>日常增量</b>极度省请求：单源论文不查、S2 无独有引文的论文免查 Scholar，其余变动会合并抖动（每篇隔 6 小时）并按 Google Scholar 时间倒序仅翻前几页；遇到人机验证会自动停下退避，绝不清空已有数据。
+    </div>
+    <div class="button-row">
+      <button id="ccRun" type="button" class="secondary">立即核对增量</button>
+      <button id="ccReset" type="button" class="secondary">重新全量校准</button>
+    </div>
+    <div id="ccStatus" class="hint"></div>
   </div>
 
   <div class="row">
@@ -96,30 +122,6 @@
   <div id="baselineIntervalRow" class="row hidden">
     <label for="baselineIntervalDays">自动开始间隔（天）</label>
     <input id="baselineIntervalDays" type="number" min="1" step="1" value="10">
-  </div>
-
-  <hr>
-
-  <h2>引用交叉验证（可选）</h2>
-  <div class="row">
-    <label class="inline"><input id="crossCheckEnabled" type="checkbox"> 启用 Google Scholar × Semantic Scholar 交叉验证</label>
-    <div class="hint">
-      两个来源各自列出“引用了你论文的作品”，扩展把它们按标题合并去重，得到并集。
-      例如 Semantic Scholar 有 A、B、C，Scholar 有 B、C、D、E，合起来是 A、B、C、D、E 共 5 篇。
-      需要<b>同时填写</b>上面两个作者 ID。
-    </div>
-    <div class="hint">
-      <b>首次</b>会逐篇抓取全部引用列表；Scholar 一侧很慢，会在后台每分钟处理一小批，几十分钟内完成。
-      <b>之后</b>只重新抓引用数有变化的论文。默认关闭，因为它会向 Scholar 发出比普通刷新多得多的请求；
-      一旦被要求人机验证，会自动停下并等待数小时后再试。
-    </div>
-  </div>
-  <div class="row">
-    <div class="button-row">
-      <button id="ccRun" type="button" class="secondary">立即检查变化</button>
-      <button id="ccReset" type="button" class="secondary">重新全量验证</button>
-    </div>
-    <div id="ccStatus" class="hint"></div>
   </div>
 
   <hr>

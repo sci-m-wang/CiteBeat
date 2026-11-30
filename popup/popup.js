@@ -32,15 +32,34 @@ function baselineModeLabel(settings) {
   return '手动';
 }
 
+function getSource(settings) {
+  if (!settings) return 'scholar';
+  if (settings.source === 'semanticscholar') return 'semanticscholar';
+  if (settings.source === 'combined') return 'combined';
+  return 'scholar';
+}
+
+function sourceLabel(settings) {
+  const src = getSource(settings);
+  if (src === 'semanticscholar') return 'Semantic Scholar';
+  if (src === 'combined') return 'CiteBeat 综合';
+  return 'Google Scholar';
+}
+
 function getActiveAuthorId(settings) {
   if (!settings) return '';
-  return settings.source === 'semanticscholar'
-    ? (settings.semanticScholarId || '')
-    : (settings.scholarId || '');
+  const src = getSource(settings);
+  if (src === 'semanticscholar') return settings.semanticScholarId || '';
+  if (src === 'combined') {
+    return (settings.scholarId && settings.semanticScholarId)
+      ? `${settings.scholarId}|${settings.semanticScholarId}`
+      : '';
+  }
+  return settings.scholarId || '';
 }
 
 function getTrackingKey(settings) {
-  const source = settings?.source === 'semanticscholar' ? 'semanticscholar' : 'scholar';
+  const source = getSource(settings);
   const authorId = getActiveAuthorId(settings);
   return authorId ? `${source}:${authorId}` : '';
 }
@@ -213,20 +232,19 @@ function computeGrowth(current, baseline) {
   return { positive, negative };
 }
 
-// The union of what both sources list as citing each paper. Hidden unless the
-// feature is on and both author ids are present.
-function renderCrossCheck(settings, stored) {
-  const box = $('crossCheck');
-  const on = settings && settings.crossCheckEnabled && settings.scholarId && settings.semanticScholarId;
+// Combined-source composition strip under the top total. Only visible when
+// source === 'combined' and both author IDs are configured.
+function renderCombinedBar(settings, stored) {
+  const box = $('combinedBar');
+  const on = getSource(settings) === 'combined' && !!(settings.scholarId && settings.semanticScholarId);
   box.classList.toggle('hidden', !on);
-  if (!on) return;
+  if (!on) return { calibrated: true, complete: true };
 
   const key = `${settings.scholarId}|${settings.semanticScholarId}`;
   const cc = typeof CrossCheck !== 'undefined' ? CrossCheck.normalizeState(stored, key) : null;
   const s = cc && cc.summary;
   const status = cc ? CrossCheck.describeStatus(cc) : null;
 
-  // Nothing to explain once it is done; the badge already says "已核对".
   const note = $('ccNote');
   const showNote = !!status && status.level !== 'ok';
   note.classList.toggle('hidden', !showNote);
@@ -236,26 +254,28 @@ function renderCrossCheck(settings, stored) {
   }
 
   if (!s || s.papers === 0) {
-    $('ccBadge').textContent = '—';
-    $('ccMeta').textContent = '';
-    $('ccLine').textContent = '';
-    $('ccSub').textContent = '';
+    $('ccMeta').textContent = '待校准';
+    $('ccSub').textContent = '等待拉取 Google Scholar 与 Semantic Scholar 数据…';
     $('ccDetails').classList.add('hidden');
-    return;
+    return { calibrated: false, complete: false };
   }
 
-  const partial = !s.complete;
-  $('ccBadge').textContent = (partial ? '≥ ' : '') + s.union;
-  $('ccMeta').textContent = s.complete ? '已核对' : `${s.verifiedPapers}/${s.papers} 篇`;
-  $('ccLine').innerHTML = partial
-    ? `并集至少 <b>${s.union}</b> 篇施引文献（还有论文没核对完）`
-    : `并集 <b>${s.union}</b> 篇施引文献 · 两端共有 ${s.both}`;
-  // Only papers checked on both sides can be compared; see summarize().
-  $('ccSub').textContent = s.verifiedPapers === 0
-    ? ''
-    : `${partial ? `已核对的 ${s.verifiedPapers} 篇中：共有 ${s.both} · ` : ''}`
-      + `仅 Scholar ${s.gsOnly} · 仅 Semantic Scholar ${s.s2Only} · `
-      + `Scholar 列表 ${s.gsList}/计数 ${s.gsCount} · Semantic Scholar 列表 ${s.s2List}/计数 ${s.s2Count}`;
+  if (s.complete) {
+    $('ccMeta').textContent = '已校准';
+  } else if (cc.status && cc.status.state === 'cooling') {
+    $('ccMeta').textContent = '待增量核对';
+  } else if (s.dedupPapers > 0) {
+    $('ccMeta').textContent = `校准 ${s.verifiedDedupPapers}/${s.dedupPapers}`;
+  } else {
+    $('ccMeta').textContent = `${s.verifiedPapers}/${s.papers} 篇`;
+  }
+
+  const parts = [`GS ${s.totalGsCount}`, `S2 ${s.totalS2Count}`];
+  if (s.verifiedPapers > 0) {
+    parts.push(`重合 ${s.both}`);
+    parts.push(`S2 独有 ${s.s2Only}`);
+  }
+  $('ccSub').textContent = parts.join(' · ');
 
   const list = $('ccList');
   list.innerHTML = '';
@@ -264,17 +284,24 @@ function renderCrossCheck(settings, stored) {
     li.className = 'item';
     const t = document.createElement('span');
     t.className = 't';
-    t.textContent = r.title + (r.verified ? '' : '  · 待核对');
+    t.textContent = r.title + (r.verified ? '' : '  · 待校准');
     const d = document.createElement('div');
     d.className = 'd';
-    d.textContent = '∪ ' + r.union;
+    d.textContent = String(r.union);
     const c = document.createElement('div');
     c.className = 'c';
-    c.textContent = `S ${r.gsList == null ? '—' : r.gsList} · SS ${r.s2List == null ? '—' : r.s2List} · 共有 ${r.both}`;
+    if (!r.needsDedup) {
+      c.textContent = r.gsCount ? `仅 GS ${r.gsCount}` : (r.s2Count ? `仅 S2 ${r.s2Count}` : '0');
+    } else if (r.verified) {
+      c.textContent = `GS ${r.gsCount} · S2 ${r.s2Count} · 重合 ${r.both}`;
+    } else {
+      c.textContent = `GS ${r.gsCount} · S2 ${r.s2Count} · 保底`;
+    }
     li.append(t, d, c);
     list.appendChild(li);
   }
   $('ccDetails').classList.toggle('hidden', s.rows.length === 0);
+  return { calibrated: !!s.calibrated, complete: !!s.complete };
 }
 
 async function render() {
@@ -283,28 +310,35 @@ async function render() {
     'citations', 'currentPapers', 'baselinePapers', 'baselineAt', 'lastUpdatedAt', 'lastError', 'citationHistory', 'crossCheck'
   ]);
 
-  const configured = settings && (
-    (settings.source === 'semanticscholar' && settings.semanticScholarId) ||
-    (settings.source !== 'semanticscholar' && settings.scholarId)
+  const source = getSource(settings);
+  const configured = !!settings && (
+    (source === 'semanticscholar' && !!settings.semanticScholarId) ||
+    (source === 'scholar' && !!settings.scholarId) ||
+    (source === 'combined' && !!settings.scholarId && !!settings.semanticScholarId)
   );
 
-  const src = (settings && settings.source) === 'semanticscholar' ? 'Semantic Scholar' : 'Google Scholar';
-  $('sourceTag').textContent = src;
-  $('total').textContent = state.citations || '—';
+  const combinedMeta = renderCombinedBar(settings, state.crossCheck);
+  $('sourceTag').textContent = sourceLabel(settings);
+  if ($('totalLabel')) {
+    $('totalLabel').textContent = source === 'combined' ? 'CiteBeat 综合引用' : '总引用';
+  }
+  const lowerBound = source === 'combined' && state.citations && !combinedMeta.calibrated;
+  $('total').textContent = state.citations ? (lowerBound ? `≥ ${state.citations}` : state.citations) : '—';
   $('updatedAt').textContent = state.lastUpdatedAt ? `更新: ${fmtTime(state.lastUpdatedAt)}` : '尚未更新';
   $('baselineAt').textContent = state.baselineAt
     ? `本周期从 ${fmtTime(state.baselineAt)} 开始 · ${baselineModeLabel(settings)}`
     : '';
   renderTrend(settings, state.citationHistory);
-  renderCrossCheck(settings, state.crossCheck);
 
   if (!configured) {
-    $('err').innerHTML = '还未配置作者 ID。<a href="#" id="goOpt">点此前往设置</a>';
+    $('err').innerHTML = source === 'combined'
+      ? '“CiteBeat 综合”需要同时填写两个作者 ID。<a href="#" id="goOpt">点此前往设置</a>'
+      : '还未配置作者 ID。<a href="#" id="goOpt">点此前往设置</a>';
     $('err').classList.remove('hidden');
     const link = document.getElementById('goOpt');
     if (link) link.addEventListener('click', (e) => { e.preventDefault(); chrome.runtime.openOptionsPage(); });
   } else if (state.lastError) {
-    const isWarning = state.lastError.startsWith('本次只抓到');
+    const isWarning = state.lastError.startsWith('本次只抓到') || state.lastError.includes('已保留上次缓存');
     $('err').textContent = (isWarning ? '提示: ' : '错误: ') + state.lastError;
     $('err').classList.remove('hidden');
   } else {

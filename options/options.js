@@ -14,8 +14,7 @@ const DEFAULTS = {
   githubRepo: '',
   githubBranch: 'main',
   githubPath: 'data/citations.json',
-  githubCommitMessage: 'chore(citebeat): update citation snapshot',
-  crossCheckEnabled: false
+  githubCommitMessage: 'chore(citebeat): update citation snapshot'
 };
 
 const GITHUB_ORIGIN_PATTERN = 'https://api.github.com/*';
@@ -48,8 +47,11 @@ async function load() {
   const baselineMode = ['manual', 'weekly', 'monthly', 'interval'].includes(s.baselineMode)
     ? s.baselineMode
     : 'manual';
+  const source = ['scholar', 'semanticscholar', 'combined'].includes(s.source)
+    ? s.source
+    : 'scholar';
   document.querySelectorAll('input[name=source]').forEach(el => {
-    el.checked = (el.value === s.source);
+    el.checked = (el.value === source);
   });
   $('scholarId').value = s.scholarId || '';
   $('semanticScholarId').value = s.semanticScholarId || '';
@@ -59,9 +61,9 @@ async function load() {
   });
   $('baselineIntervalDays').value = s.baselineIntervalDays || 10;
   updateBaselineIntervalVisibility();
+  updateCombinedPanelVisibility();
 
   $('endpointEnabled').checked = !!s.endpointEnabled;
-  $('crossCheckEnabled').checked = !!s.crossCheckEnabled;
   await renderCrossCheckStatus();
   const endpointMode = s.endpointMode === 'github' ? 'github' : 'generic';
   document.querySelectorAll('input[name=endpointMode]').forEach(el => {
@@ -293,7 +295,7 @@ function validateBackupSettings(settings) {
     throw new Error('备份中的设置格式不正确');
   }
   const source = settings.source || DEFAULTS.source;
-  if (!['scholar', 'semanticscholar'].includes(source)) {
+  if (!['scholar', 'semanticscholar', 'combined'].includes(source)) {
     throw new Error('备份中的数据来源不受支持');
   }
   const baselineMode = settings.baselineMode || DEFAULTS.baselineMode;
@@ -384,6 +386,18 @@ async function importBackupFile(file) {
   setStatus(`已导入备份（${historyCount} 条历史）`);
 }
 
+function updateCombinedPanelVisibility() {
+  const source = document.querySelector('input[name=source]:checked')?.value || 'scholar';
+  $('combinedPanel').classList.toggle('hidden', source !== 'combined');
+}
+
+document.querySelectorAll('input[name=source]').forEach(el => {
+  el.addEventListener('change', async () => {
+    updateCombinedPanelVisibility();
+    await renderCrossCheckStatus();
+  });
+});
+
 document.querySelectorAll('input[name=baselineMode]').forEach(el => {
   el.addEventListener('change', updateBaselineIntervalVisibility);
 });
@@ -401,6 +415,9 @@ $('save').addEventListener('click', async () => {
   }
   if (source === 'semanticscholar' && !semanticScholarId) {
     setStatus('请填写 Semantic Scholar author id', true); return;
+  }
+  if (source === 'combined' && (!scholarId || !semanticScholarId)) {
+    setStatus('选择“CiteBeat 综合”需要同时填写两个作者 ID', true); return;
   }
 
   let endpointValues;
@@ -432,7 +449,6 @@ $('save').addEventListener('click', async () => {
       periodMinutes,
       baselineMode,
       baselineIntervalDays,
-      crossCheckEnabled: $('crossCheckEnabled').checked,
       ...endpointValues
     },
     ...readCredentialPatch(endpointValues.endpointMode)
@@ -441,6 +457,7 @@ $('save').addEventListener('click', async () => {
   clearCredentialInputs();
   $('welcome').classList.remove('show');
   await renderEndpointStatus();
+  await renderCrossCheckStatus();
   setStatus(sourceChanged ? '已保存，正在刷新…' : '已保存');
 });
 
@@ -495,7 +512,7 @@ $('previewSnapshot').addEventListener('click', async () => {
   }
 });
 
-// ---- cross-source verification ----
+// ---- combined source calibration ----
 function setCcMessage(text, isErr = false) {
   const el = $('ccStatus');
   el.textContent = text;
@@ -506,20 +523,22 @@ async function renderCrossCheckStatus() {
   const { settings, crossCheck } = await chrome.storage.local.get(['settings', 'crossCheck']);
   const s = { ...DEFAULTS, ...(settings || {}) };
   const el = $('ccStatus');
-  if (!s.crossCheckEnabled) { setCcMessage('未启用'); return; }
+  const selected = document.querySelector('input[name=source]:checked')?.value || s.source;
+  if (selected !== 'combined') { setCcMessage(''); return; }
+  if (s.source !== 'combined') { setCcMessage('点击下方“保存”后即可启用 CiteBeat 综合来源。'); return; }
   if (!s.scholarId || !s.semanticScholarId) { setCcMessage('需要同时填写两个来源的作者 ID', true); return; }
-  if (typeof CrossCheck === 'undefined') { setCcMessage('交叉验证模块未能加载', true); return; }
+  if (typeof CrossCheck === 'undefined') { setCcMessage('综合聚合模块未能加载', true); return; }
   const st = CrossCheck.normalizeState(crossCheck, `${s.scholarId}|${s.semanticScholarId}`);
   const d = CrossCheck.describeStatus(st);
-  const tail = st.summary && st.summary.papers ? ` · 并集 ${st.summary.union} 篇` : '';
+  const tail = st.summary && st.summary.papers ? ` · 综合引用 ${st.summary.union}` : '';
   el.textContent = d.text + tail;
   el.className = 'hint' + (d.level === 'error' || d.level === 'warn' ? ' err' : d.level === 'ok' ? ' ok' : '');
 }
 
 async function runCrossCheck(type, busy) {
   const { settings } = await chrome.storage.local.get('settings');
-  if (!settings || !settings.crossCheckEnabled) { setCcMessage('请先勾选并点“保存”', true); return; }
-  if (type === 'crossCheckReset' && !confirm('清空已核对的结果并重新全量验证？会再次逐篇抓取全部引用列表。')) return;
+  if (!settings || settings.source !== 'combined') { setCcMessage('请先选择“CiteBeat 综合”并点“保存”', true); return; }
+  if (type === 'crossCheckReset' && !confirm('清空已存的本地引文底账并重新全量校准？会再次在后台缓慢抓取双源论文的引用列表。')) return;
   setCcMessage(busy);
   try {
     const res = await chrome.runtime.sendMessage({ type });
@@ -533,8 +552,8 @@ async function runCrossCheck(type, busy) {
   await renderCrossCheckStatus();
 }
 
-$('ccRun').addEventListener('click', () => runCrossCheck('crossCheckRun', '正在检查…'));
-$('ccReset').addEventListener('click', () => runCrossCheck('crossCheckReset', '正在重新验证…'));
+$('ccRun').addEventListener('click', () => runCrossCheck('crossCheckRun', '正在核对增量…'));
+$('ccReset').addEventListener('click', () => runCrossCheck('crossCheckReset', '正在重新校准…'));
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && (changes.crossCheck || changes.settings)) renderCrossCheckStatus();
 });

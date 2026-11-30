@@ -1,15 +1,26 @@
-// crosscheck.js — pure helpers for cross-source citation verification.
+// crosscheck.js — pure helpers for CiteBeat's combined (Google Scholar ∪
+// Semantic Scholar) citation layer and incremental citing-list deduplication.
 //
-// Loaded into the service worker with importScripts() and directly by the test
-// suite, so it must stay free of chrome.* and DOM access. Everything stateful
-// (fetching, storage, alarms) lives in background.js.
+// Loaded into the service worker with importScripts(), into popup/options via
+// <script>, and directly by the test suite, so it must stay free of chrome.*
+// and DOM access. Everything stateful (fetching, storage, alarms) lives in
+// background.js.
 //
-// Model: for every paper the user owns, each source (Google Scholar, Semantic
-// Scholar) can list the works that cite it. The two lists are merged on a
-// normalised title, so {A,B,C} from one source and {B,C,D,E} from the other
-// give the union {A,B,C,D,E}. The headline figure is the sum of those per-paper
-// unions, which matches how both sources count a total (a work citing two of
-// your papers counts twice).
+// Model:
+//   - Single-source papers (only GS or only S2, or 0 on the other side) need
+//     zero citing-list requests: their CiteBeat count is simply that source's
+//     count.
+//   - Paired papers (citations > 0 on both sides) merge citing works on a
+//     normalised Unicode title: {A,B,C} ∪ {B,C,D,E} = {A,B,C,D,E}.
+//   - A paper's CiteBeat count is max(gsCount, s2Count, |GS_list ∪ S2_list|),
+//     so it is always an immediate lower bound (>= max(GS, S2)) during cold
+//     start and never dips below Scholar's own count past the 1,000-hit cap.
+//   - Once a paper's baseline GS list is stored locally:
+//       * If s2Only === 0 and only GS grew, the new GS citations cannot overlap
+//         with S2 — 0 GS requests needed until S2 later adds new items.
+//       * Otherwise, positive GS growth uses Scholar's date-sorted view
+//         (scisbd=1) and stops early once the delta is found or consecutive
+//         already-known works appear, coalesced behind a per-paper cooldown.
 
 var CrossCheck = (function () {
   'use strict';
@@ -19,8 +30,18 @@ var CrossCheck = (function () {
   const KEY_MAX = 100;
   const TITLE_KEEP = 160;
   const PREFIX_MIN = 30;
-  const STATE_VERSION = 1;
+  const STATE_VERSION = 2;
   const GS_RESULT_CAP = 1000;            // Scholar never serves past the first 1000 hits
+
+  // Request-reduction thresholds for incremental Scholar sync.
+  const GS_INC_MAX_DELTA = 50;
+  const GS_INC_MAX_AGE_MS = 300 * 24 * 60 * 60 * 1000; // scisbd=1 spans ~1 year
+  const GS_INC_COOLDOWN_MS = 6 * 60 * 60 * 1000;      // coalesce +1 jitters per paper
+  const GS_INC_STOP_KNOWN = 5;                        // consecutive known hits => stop
+  const GS_INC_MAX_PAGES = 3;                         // hard page cap per incremental check
+  const GS_SMALL_PAPER_MAX = 30;                      // <=3 pages: cheap to re-fetch on drop
+  const GS_DROP_MIN = 5;
+  const GS_DROP_RATIO = 0.05;
 
   // ---------- text helpers ----------
   function safeChr(n) {
@@ -62,10 +83,22 @@ var CrossCheck = (function () {
     return String(t).replace(/\s*(?:…|\.\.\.)\s*$/, '').trim();
   }
 
+  // ---------- Google Scholar URL builders ----------
+  // Never pass num=20: Scholar serves 10 results/page by default and flags
+  // non-default num= parameters aggressively with /sorry/index captchas.
+  function buildGsPageUrl(citesId, start, opts) {
+    const s = Math.max(0, Number(start) || 0);
+    const tail = s > 0 ? `&start=${s}` : '';
+    if (opts && opts.sortByDate) {
+      return `https://scholar.google.com/scholar?hl=en&as_sdt=2005&sciodt=0,5&cites=${citesId}&scisbd=1${tail}`;
+    }
+    return `https://scholar.google.com/scholar?oi=bibs&hl=en&cites=${citesId}${tail}`;
+  }
+
   // ---------- Google Scholar "cited by" page ----------
   function cleanGsTitle(inner) {
     let t = String(inner);
-    // Type badges such as [PDF] / [HTML] live in their own spans.
+    // Type badges such as [PDF] / [HTML] / [CITATION][C] live in their own spans.
     t = t.replace(/<span\b[^>]*\bclass="[^"]*\bgs_ct[12]\b[^"]*"[^>]*>[\s\S]*?<\/span>/gi, ' ');
     t = squash(decodeEntities(stripTags(t)));
     t = t.replace(/^(?:\[(?:PDF|HTML|BOOK|B|CITATION|C|DOC|PS)\]\s*)+/i, '');
@@ -128,7 +161,7 @@ var CrossCheck = (function () {
 
   // The smallest `start=` offset on the page that lies beyond the current one.
   // Following the page's own links keeps this correct whatever page size
-  // Scholar actually serves, instead of assuming that num=20 was honoured.
+  // Scholar serves.
   function findNextStart(html, currentStart) {
     const re = /href="[^"]*[?&;](?:amp;)?start=(\d+)/gi;
     let best = null;
@@ -259,17 +292,28 @@ var CrossCheck = (function () {
     };
   }
 
-  // Storage can hold anything (an old build, a hand-edited backup), so nothing
-  // downstream may assume the shape.
+  // Storage can hold anything (an older v1 build, a hand-edited backup), so
+  // nothing downstream may assume the shape. v1 states are upgraded in place so
+  // previously fetched citing lists are preserved.
   function normalizeState(raw, key) {
     const base = newState(key);
-    if (!raw || typeof raw !== 'object' || raw.version !== STATE_VERSION || raw.key !== key) return base;
+    if (!raw || typeof raw !== 'object' || raw.key !== key) return base;
+    if (raw.version !== STATE_VERSION && raw.version !== 1) return base;
     const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
+    const papers = isObj(raw.papers) ? raw.papers : {};
+    if (raw.version === 1) {
+      for (const e of Object.values(papers)) {
+        if (e && e.gs && e.gs.at > 0 && !e.gs.fullAt) {
+          e.gs = { ...e.gs, fullAt: e.gs.at };
+        }
+      }
+    }
     return {
       ...base,
       ...raw,
+      version: STATE_VERSION,
       targets: isObj(raw.targets) ? raw.targets : {},
-      papers: isObj(raw.papers) ? raw.papers : {},
+      papers,
       blocked: { ...base.blocked, ...(isObj(raw.blocked) ? raw.blocked : {}) },
       blockStreak: { ...base.blockStreak, ...(isObj(raw.blockStreak) ? raw.blockStreak : {}) },
       failures: isObj(raw.failures) ? raw.failures : {},
@@ -284,11 +328,24 @@ var CrossCheck = (function () {
     return state.papers[pk];
   }
 
+  function countCites(e) {
+    let listUnion = 0, both = 0, gsOnly = 0, s2Only = 0, gsList = 0, s2List = 0;
+    for (const c of Object.values((e && e.cites) || {})) {
+      if (!c || !c.s) continue;
+      listUnion++;
+      if (c.s === 3) { both++; gsList++; s2List++; }
+      else if (c.s === 1) { gsOnly++; gsList++; }
+      else if (c.s === 2) { s2Only++; s2List++; }
+    }
+    return { listUnion, both, gsOnly, s2Only, gsList, s2List };
+  }
+
   // Replace one source's contribution for one paper, leaving the other
-  // source's untouched. This is what makes per-source incremental refresh safe.
-  function applyList(state, pk, src, items, count, now) {
+  // source's untouched. This is what makes per-source refresh safe.
+  function applyList(state, pk, src, items, count, now, opts) {
     const e = entryOf(state, pk);
     const bit = BIT[src];
+    const ts = now || Date.now();
     for (const k of Object.keys(e.cites)) e.cites[k].s &= ~bit;
     const seen = new Set();
     for (const it of items || []) {
@@ -301,19 +358,96 @@ var CrossCheck = (function () {
       if (!c.y && it.year) c.y = it.year;
     }
     for (const k of Object.keys(e.cites)) if (!e.cites[k].s) delete e.cites[k];
-    e[src] = { count: count || 0, at: now || Date.now(), listSize: seen.size };
+    const meta = { count: count || 0, at: ts, listSize: seen.size };
+    if (src === 'gs') {
+      const prevFull = e.gs && e.gs.fullAt ? e.gs.fullAt : 0;
+      meta.fullAt = opts && opts.full === false ? prevFull : ts;
+    }
+    e[src] = meta;
+  }
+
+  // Merge newly discovered items from a date-sorted (scisbd=1) Scholar fetch
+  // without discarding any previously stored GS citing titles.
+  function mergeIncremental(state, pk, src, newItems, newCount, now) {
+    const e = entryOf(state, pk);
+    const bit = BIT[src];
+    const ts = now || Date.now();
+    let added = 0;
+    for (const it of newItems || []) {
+      const k = citeKey(it.title);
+      if (!k) continue;
+      const c = e.cites[k] || (e.cites[k] = { t: '', y: null, s: 0 });
+      if ((c.s & bit) === 0) {
+        c.s |= bit;
+        added++;
+      }
+      if (!c.t) c.t = String(it.title).slice(0, TITLE_KEEP);
+      if (!c.y && it.year) c.y = it.year;
+    }
+    let listSize = 0;
+    for (const c of Object.values(e.cites)) if (c && (c.s & bit)) listSize++;
+    const prev = e[src] || {};
+    const meta = { count: newCount || 0, at: ts, listSize };
+    if (src === 'gs') {
+      meta.fullAt = prev.fullAt || ts;
+      meta.lastIncAdded = added;
+    }
+    e[src] = meta;
+    return { added, listSize };
+  }
+
+  // Evaluate one page of a date-sorted (scisbd=1) incremental GS fetch against
+  // the already-stored citing set. Returns new items found on this page plus
+  // whether the incremental scan should stop early.
+  function stepGsIncremental(entry, pageItems, delta, acc) {
+    const existing = (entry && entry.cites) || {};
+    const seenNew = acc.seenNew || new Set();
+    const added = acc.added || [];
+    let consecutiveKnown = acc.consecutiveKnown || 0;
+    let newOnPage = 0;
+
+    for (const it of pageItems || []) {
+      const k = citeKey(it.title);
+      if (!k) continue;
+      const alreadyGs = !!(existing[k] && (existing[k].s & BIT.gs));
+      if (alreadyGs) {
+        consecutiveKnown++;
+      } else {
+        consecutiveKnown = 0;
+        if (!seenNew.has(k)) {
+          seenNew.add(k);
+          added.push({ title: it.title, year: it.year });
+          newOnPage++;
+        }
+      }
+    }
+
+    const pagesFetched = (acc.pagesFetched || 0) + 1;
+    const stop = added.length >= delta
+      || consecutiveKnown >= GS_INC_STOP_KNOWN
+      || pagesFetched >= GS_INC_MAX_PAGES
+      || (pageItems || []).length === 0;
+
+    return { seenNew, added, consecutiveKnown, pagesFetched, newOnPage, stop };
   }
 
   function dropSource(state, pk, src) {
     const e = state.papers[pk];
     if (!e) return;
-    applyList(state, pk, src, [], 0, 0);
+    applyList(state, pk, src, [], 0, 0, { full: false });
     delete e[src];
+  }
+
+  // Only papers with positive citations on BOTH sources can have overlapping
+  // citing works. Single-source papers need zero citing-list requests.
+  function needsDedup(target) {
+    return !!(target && target.gs && (target.gs.count || 0) > 0
+      && target.s2 && (target.s2.count || 0) > 0);
   }
 
   // Install the latest per-paper counts from both sources. Anything that needs
   // no network (a paper that dropped to zero, or vanished from a source) is
-  // settled here; the rest becomes a pending job.
+  // settled here; the rest becomes a pending job only when both sides > 0.
   function reconcile(state, targets, now) {
     state.targets = targets;
     for (const pk of Object.keys(state.papers)) if (!targets[pk]) delete state.papers[pk];
@@ -330,29 +464,84 @@ var CrossCheck = (function () {
     state.plannedAt = now;
   }
 
-  function isFresh(side, have) {
-    if (!side) return true;
-    const count = side.count || 0;
-    if (count === 0) return true;
-    return !!have && have.count === count && have.at > 0;
+  function isS2Fresh(side, have) {
+    if (!side || (side.count || 0) === 0) return true;
+    return !!have && have.count === side.count && have.at > 0;
   }
 
-  // Papers whose list is missing or was fetched at a different count. The first
-  // run therefore verifies everything, and later runs only touch what changed,
-  // with no separate "first run" flag to get out of step.
-  function pendingJobs(state) {
+  // Decide what (if anything) needs to be fetched from Google Scholar for one
+  // paper, implementing all 5 request-reduction rules:
+  //   1. Single-source paper => 'none' (0 requests)
+  //   2. Missing baseline => 'full' (gentle cold-start build)
+  //   3. Positive delta + fresh S2 with s2Only === 0 => 'deferred_exact' (0 requests)
+  //   4. Positive delta <= GS_INC_MAX_DELTA => 'incremental' (scisbd=1 + 6h cooldown)
+  //   5. Tiny flicker drop on a big paper => 'tolerated_drop' (0 requests)
+  function planGsSide(target, entry, now) {
+    if (!needsDedup(target)) return { state: 'none', delta: 0, readyAt: 0 };
+    if (!target.gs.citesId) return { state: 'missing_link', delta: 0, readyAt: 0 };
+
+    const have = entry && entry.gs;
+    const count = target.gs.count || 0;
+    if (!have || !have.fullAt) {
+      return { state: 'full', delta: count, readyAt: 0 };
+    }
+    const delta = count - (have.count || 0);
+    if (delta === 0) return { state: 'fresh', delta: 0, readyAt: 0 };
+
+    if (delta > 0) {
+      if (isS2Fresh(target.s2, entry && entry.s2) && countCites(entry).s2Only === 0) {
+        return { state: 'deferred_exact', delta, readyAt: 0 };
+      }
+      const ageOk = !now || !have.at || (now - have.at) < GS_INC_MAX_AGE_MS;
+      if (delta <= GS_INC_MAX_DELTA && ageOk) {
+        return {
+          state: 'incremental',
+          delta,
+          readyAt: have.at ? have.at + GS_INC_COOLDOWN_MS : 0
+        };
+      }
+      return { state: 'full', delta, readyAt: 0 };
+    }
+
+    // delta < 0: small papers re-fetch cheaply; big papers ignore tiny flickers.
+    const drop = -delta;
+    if (have.count <= GS_SMALL_PAPER_MAX || drop >= Math.max(GS_DROP_MIN, Math.ceil(have.count * GS_DROP_RATIO))) {
+      return { state: 'full', delta, readyAt: 0 };
+    }
+    return { state: 'tolerated_drop', delta, readyAt: 0 };
+  }
+
+  function pendingJobs(state, now) {
+    const ts = now || Date.now();
     const jobs = [];
     for (const [pk, t] of Object.entries(state.targets)) {
+      if (!needsDedup(t)) continue;
       const e = state.papers[pk] || {};
-      for (const src of SOURCES) {
-        const side = t[src];
-        if (!side || (side.count || 0) === 0) continue;
-        if (src === 'gs' && !side.citesId) continue;   // no link to follow yet
-        if (!isFresh(side, e[src])) jobs.push({ pk, src, count: side.count });
+      if (!isS2Fresh(t.s2, e.s2)) {
+        jobs.push({
+          pk,
+          src: 's2',
+          mode: 'full',
+          count: t.s2.count || 0,
+          delta: (t.s2.count || 0) - ((e.s2 && e.s2.count) || 0),
+          readyAt: 0
+        });
+      }
+      const gsPlan = planGsSide(t, e, ts);
+      if (gsPlan.state === 'full' || gsPlan.state === 'incremental') {
+        jobs.push({
+          pk,
+          src: 'gs',
+          mode: gsPlan.state,
+          count: t.gs.count || 0,
+          delta: gsPlan.delta,
+          readyAt: gsPlan.readyAt || 0
+        });
       }
     }
     jobs.sort((a, b) => {
       if (a.src !== b.src) return a.src === 's2' ? -1 : 1;
+      if (a.mode !== b.mode) return a.mode === 'incremental' ? -1 : 1;
       return a.count - b.count;   // small lists first so progress shows early
     });
     return jobs;
@@ -361,66 +550,184 @@ var CrossCheck = (function () {
   function missingLinks(state) {
     let n = 0;
     for (const t of Object.values(state.targets)) {
-      if (t.gs && (t.gs.count || 0) > 0 && !t.gs.citesId) n++;
+      if (needsDedup(t) && !t.gs.citesId) n++;
     }
     return n;
   }
 
   function summarize(state, now) {
-    // The union counts every paper, so while some are still unverified it is a
-    // lower bound. The breakdown (shared / only one side / list versus count)
-    // only makes sense where BOTH sides are in: an unverified paper has only one
-    // list, and counting it would show its whole list as "only on that source".
-    const all = { union: 0 };
+    const ts = now || Date.now();
+    const all = { union: 0, totalGsCount: 0, totalS2Count: 0 };
     const ver = { union: 0, both: 0, gsOnly: 0, s2Only: 0, gsCount: 0, s2Count: 0, gsList: 0, s2List: 0 };
     const rows = [];
     let verified = 0;
+    let dedupPapers = 0;
+    let verifiedDedupPapers = 0;
+    let singleSourcePapers = 0;
+    let deferredPapers = 0;
+    let coolingPapers = 0;
+    let calibratedCount = 0;
+
     for (const [pk, t] of Object.entries(state.targets)) {
       const e = state.papers[pk];
-      let union = 0, both = 0, gsOnly = 0, s2Only = 0;
-      for (const c of Object.values((e && e.cites) || {})) {
-        union++;
-        if (c.s === 3) both++;
-        else if (c.s === 1) gsOnly++;
-        else if (c.s === 2) s2Only++;
+      const g = t.gs ? (t.gs.count || 0) : 0;
+      const s = t.s2 ? (t.s2.count || 0) : 0;
+      all.totalGsCount += g;
+      all.totalS2Count += s;
+
+      const dedup = needsDedup(t);
+      let union, both, gsOnly, s2Only, gsList, s2List, fresh, calibrated, gsState;
+
+      if (!dedup) {
+        singleSourcePapers++;
+        union = g + s;
+        both = 0;
+        gsOnly = g;
+        s2Only = s;
+        gsList = null;
+        s2List = null;
+        fresh = true;
+        calibrated = true;
+        gsState = 'none';
+      } else {
+        dedupPapers++;
+        const c = countCites(e);
+        const gsPlan = planGsSide(t, e, ts);
+        const s2Ok = isS2Fresh(t.s2, e && e.s2);
+        gsState = gsPlan.state;
+        const gsOk = gsState === 'fresh' || gsState === 'deferred_exact' || gsState === 'tolerated_drop';
+        if (gsState === 'deferred_exact') deferredPapers++;
+        if (gsState === 'incremental' && gsPlan.readyAt > ts) coolingPapers++;
+
+        union = Math.max(g, s, c.listUnion);
+        both = c.both;
+        s2Only = c.s2Only;
+        gsOnly = gsState === 'deferred_exact' ? Math.max(c.gsOnly, union - c.both) : c.gsOnly;
+        gsList = e && e.gs ? e.gs.listSize : null;
+        s2List = e && e.s2 ? e.s2.listSize : null;
+        fresh = s2Ok && gsOk;
+        calibrated = !!(e && e.gs && e.gs.fullAt > 0 && e.s2 && e.s2.at > 0);
+        if (fresh) verifiedDedupPapers++;
       }
-      const fresh = isFresh(t.gs, e && e.gs) && isFresh(t.s2, e && e.s2)
-        && !(t.gs && (t.gs.count || 0) > 0 && !t.gs.citesId);
+
+      if (calibrated) calibratedCount++;
       const row = {
         pk,
         title: t.title,
-        gsCount: t.gs ? t.gs.count || 0 : null,
-        s2Count: t.s2 ? t.s2.count || 0 : null,
-        gsList: e && e.gs ? e.gs.listSize : null,
-        s2List: e && e.s2 ? e.s2.listSize : null,
+        url: (t.gs && t.gs.url) || (t.s2 && t.s2.url) || '',
+        gsCount: t.gs ? g : null,
+        s2Count: t.s2 ? s : null,
+        gsList,
+        s2List,
         both, gsOnly, s2Only, union,
+        needsDedup: dedup,
         verified: fresh,
-        capped: !!(t.gs && (t.gs.count || 0) > GS_RESULT_CAP)
+        calibrated,
+        gsState,
+        capped: !!(t.gs && g > GS_RESULT_CAP)
       };
       rows.push(row);
       all.union += union;
       if (fresh) {
         verified++;
-        ver.union += union; ver.both += both; ver.gsOnly += gsOnly; ver.s2Only += s2Only;
-        ver.gsCount += row.gsCount || 0; ver.s2Count += row.s2Count || 0;
-        ver.gsList += row.gsList || 0; ver.s2List += row.s2List || 0;
+        ver.union += union;
+        ver.both += both;
+        ver.gsOnly += gsOnly;
+        ver.s2Only += s2Only;
+        ver.gsCount += g;
+        ver.s2Count += s;
+        ver.gsList += gsList != null ? gsList : g;
+        ver.s2List += s2List != null ? s2List : s;
       }
     }
-    rows.sort((a, b) => b.union - a.union || b.gsCount - a.gsCount);
-    const pending = pendingJobs(state).length;
+
+    rows.sort((a, b) => b.union - a.union || (b.gsCount || 0) - (a.gsCount || 0));
+    const jobs = pendingJobs(state, ts);
+    const pending = jobs.length;
     const missing = missingLinks(state);
     return {
       union: all.union,
+      totalGsCount: all.totalGsCount,
+      totalS2Count: all.totalS2Count,
       verifiedUnion: ver.union,
-      both: ver.both, gsOnly: ver.gsOnly, s2Only: ver.s2Only,
-      gsCount: ver.gsCount, s2Count: ver.s2Count, gsList: ver.gsList, s2List: ver.s2List,
+      both: ver.both,
+      gsOnly: ver.gsOnly,
+      s2Only: ver.s2Only,
+      gsCount: ver.gsCount,
+      s2Count: ver.s2Count,
+      gsList: ver.gsList,
+      s2List: ver.s2List,
       papers: rows.length,
       verifiedPapers: verified,
+      dedupPapers,
+      verifiedDedupPapers,
+      singleSourcePapers,
+      deferredPapers,
+      coolingPapers,
+      calibrated: state.plannedAt > 0 && missing === 0 && calibratedCount === rows.length,
       pendingJobs: pending,
       missingLinks: missing,
       complete: state.plannedAt > 0 && pending === 0 && missing === 0,
       rows: rows.slice(0, 100),
-      updatedAt: now || Date.now()
+      updatedAt: ts
+    };
+  }
+
+  // Project the full combined state into CiteBeat's standard paper map + total,
+  // covering every paper in state.targets (never truncated to 100).
+  function buildCombinedSnapshot(state, now) {
+    const ts = now || Date.now();
+    const summary = summarize(state, ts);
+    const papers = {};
+    let total = 0;
+
+    for (const [pk, t] of Object.entries(state.targets)) {
+      const e = state.papers[pk];
+      const g = t.gs ? (t.gs.count || 0) : 0;
+      const s = t.s2 ? (t.s2.count || 0) : 0;
+      const dedup = needsDedup(t);
+      let citations, both, gsOnly, s2Only, verified, calibrated;
+      if (!dedup) {
+        citations = g + s;
+        both = 0;
+        gsOnly = g;
+        s2Only = s;
+        verified = true;
+        calibrated = true;
+      } else {
+        const c = countCites(e);
+        const gsPlan = planGsSide(t, e, ts);
+        const s2Ok = isS2Fresh(t.s2, e && e.s2);
+        const gsOk = gsPlan.state === 'fresh' || gsPlan.state === 'deferred_exact' || gsPlan.state === 'tolerated_drop';
+        citations = Math.max(g, s, c.listUnion);
+        both = c.both;
+        s2Only = c.s2Only;
+        gsOnly = gsPlan.state === 'deferred_exact' ? Math.max(c.gsOnly, citations - c.both) : c.gsOnly;
+        verified = s2Ok && gsOk;
+        calibrated = !!(e && e.gs && e.gs.fullAt > 0 && e.s2 && e.s2.at > 0);
+      }
+      total += citations;
+      papers[pk] = {
+        id: pk,
+        title: t.title,
+        citations,
+        url: (t.gs && t.gs.url) || (t.s2 && t.s2.url) || '',
+        gsCitations: t.gs ? g : null,
+        s2Citations: t.s2 ? s : null,
+        both,
+        gsOnly,
+        s2Only,
+        needsDedup: dedup,
+        verified,
+        calibrated
+      };
+    }
+
+    return {
+      total: String(total),
+      totalNum: total,
+      papers,
+      summary
     };
   }
 
@@ -433,36 +740,56 @@ var CrossCheck = (function () {
     now = now || Date.now();
     if (!state || !state.summary) {
       if (state && state.lastError) return { level: 'error', text: state.lastError };
-      return { level: 'info', text: '尚未开始。启用并保存后，会自动开始首次全量验证。' };
+      return { level: 'info', text: '尚未开始。填写两个作者 ID 并保存后，会立即出保底数并在后台缓慢校准。' };
     }
     const s = state.summary;
     const gsWait = state.blocked && state.blocked.gs > now;
     const s2Wait = state.blocked && state.blocked.s2 > now;
+    const progress = s.dedupPapers > 0
+      ? `双源论文 ${s.verifiedDedupPapers}/${s.dedupPapers} 篇已校准`
+      : `已完成 ${s.verifiedPapers}/${s.papers} 篇`;
+
     switch (state.status && state.status.state) {
       case 'blocked': {
         const parts = [];
-        if (gsWait) parts.push(`Google Scholar 要求人机验证，已暂停抓取其引用列表，约 ${clock(state.blocked.gs)} 后自动重试。请先在浏览器里打开 scholar.google.com 完成验证`);
+        if (gsWait) parts.push(`Google Scholar 要求人机验证，已暂停抓取引文列表，约 ${clock(state.blocked.gs)} 后自动重试。可先在浏览器打开 scholar.google.com 完成验证`);
         if (s2Wait) parts.push(`Semantic Scholar 暂时限流，约 ${clock(state.blocked.s2)} 后重试`);
-        return { level: 'warn', text: (parts.join('；') || '暂停中，稍后自动重试') + `（已完成 ${s.verifiedPapers}/${s.papers} 篇）` };
+        return { level: 'warn', text: (parts.join('；') || '暂停中，稍后自动重试') + `（${progress}，期间已保留保底引用数）` };
       }
       case 'error':
-        return { level: 'error', text: (state.lastError || '部分论文反复失败，已暂停重试') + `（已完成 ${s.verifiedPapers}/${s.papers} 篇）` };
+        return { level: 'error', text: (state.lastError || '部分论文反复失败，已暂停重试') + `（${progress}）` };
       case 'waiting':
-        return { level: 'info', text: `有 ${s.missingLinks} 篇论文还缺少 Scholar 的引用链接，将在下一次刷新后补上（已完成 ${s.verifiedPapers}/${s.papers} 篇）` };
+        return { level: 'info', text: `有 ${s.missingLinks} 篇论文还缺少 Scholar 引用链接，将在下一次刷新后补上（${progress}）` };
+      case 'cooling': {
+        const jobs = pendingJobs(state, now).filter(j => j.readyAt > now);
+        const nextAt = jobs.length ? Math.min(...jobs.map(j => j.readyAt)) : 0;
+        const when = nextAt ? `约 ${clock(nextAt)} ` : '稍后';
+        return { level: 'info', text: `${s.coolingPapers || jobs.length} 篇论文的引用增量将在${when}合并核对（按时间倒序仅翻首页，可随时点“立即核对增量”）` };
+      }
       case 'running':
-        return { level: 'info', text: `验证中：${s.verifiedPapers}/${s.papers} 篇已完成。后台每分钟处理一小批，可以关掉这个窗口` };
+        return { level: 'info', text: `后台校准中：${progress}${s.singleSourcePapers ? `（已自动跳过 ${s.singleSourcePapers} 篇单源论文）` : ''}。每次只翻少量页，可放心关闭窗口` };
       default:
-        if (s.papers === 0) return { level: 'info', text: '暂时没有可验证的论文' };
-        if (s.complete) return { level: 'ok', text: `已完成：${s.verifiedPapers}/${s.papers} 篇论文的两端引用列表都已抓取并合并，之后只重新抓取引用数有变化的论文` };
-        return { level: 'info', text: `${s.verifiedPapers}/${s.papers} 篇已完成` };
+        if (s.papers === 0) return { level: 'info', text: '暂时没有可合并的论文' };
+        if (s.complete) {
+          const extras = [];
+          if (s.singleSourcePapers) extras.push(`跳过 ${s.singleSourcePapers} 篇单源论文`);
+          if (s.deferredPapers) extras.push(`${s.deferredPapers} 篇无 S2 独有项已免查 Scholar`);
+          return {
+            level: 'ok',
+            text: `已完成去重校准（${progress}${extras.length ? ' · ' + extras.join('，') : ''}），后续仅按时间倒序增量核对`
+          };
+        }
+        return { level: 'info', text: progress };
     }
   }
 
   return {
-    citeKey, decodeEntities, cleanGsTitle,
+    citeKey, decodeEntities, cleanGsTitle, buildGsPageUrl,
     classifyCitesPage, parseCitesPage, parseS2Citations,
-    pairPapers, buildTargets,
-    newState, normalizeState, applyList, reconcile, pendingJobs, summarize, describeStatus,
-    GS_RESULT_CAP, SOURCES
+    pairPapers, buildTargets, needsDedup, countCites,
+    newState, normalizeState, applyList, mergeIncremental, stepGsIncremental,
+    reconcile, planGsSide, pendingJobs, summarize, buildCombinedSnapshot, describeStatus,
+    GS_RESULT_CAP, GS_INC_MAX_DELTA, GS_INC_COOLDOWN_MS, GS_INC_STOP_KNOWN, GS_INC_MAX_PAGES,
+    GS_SMALL_PAPER_MAX, GS_DROP_MIN, GS_DROP_RATIO, SOURCES
   };
 })();

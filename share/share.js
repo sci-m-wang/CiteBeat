@@ -61,17 +61,27 @@
   }
 
   function getSource(settings) {
-    return settings?.source === 'semanticscholar' ? 'semanticscholar' : 'scholar';
+    if (settings?.source === 'semanticscholar') return 'semanticscholar';
+    if (settings?.source === 'combined') return 'combined';
+    return 'scholar';
   }
 
   function sourceLabel(settings) {
-    return getSource(settings) === 'semanticscholar' ? 'Semantic Scholar' : 'Google Scholar';
+    const src = getSource(settings);
+    if (src === 'semanticscholar') return 'Semantic Scholar';
+    if (src === 'combined') return 'CiteBeat Combined';
+    return 'Google Scholar';
   }
 
   function getActiveAuthorId(settings) {
-    return getSource(settings) === 'semanticscholar'
-      ? (settings.semanticScholarId || '')
-      : (settings.scholarId || '');
+    const src = getSource(settings);
+    if (src === 'semanticscholar') return settings.semanticScholarId || '';
+    if (src === 'combined') {
+      return (settings.scholarId && settings.semanticScholarId)
+        ? `${settings.scholarId}|${settings.semanticScholarId}`
+        : '';
+    }
+    return settings.scholarId || '';
   }
 
   function getTrackingKey(settings) {

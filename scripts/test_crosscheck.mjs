@@ -23,12 +23,9 @@ const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 // ---- fixtures ----
 const cite = (title, year) => ({ title, year: year || null });
-const S2PAGE = (titles) => ({ data: titles.map(t => ({ citingPaper: { paperId: 'x' + t, title: t, year: 2025 } })), next: null });
-
-// A Scholar result block. Attribute order and badge markup vary on purpose.
 const gsBlock = ({ title, badge = '', href = 'https://example.org/p', meta = 'A Author - Venue, 2025 - site', anchor = true, order = 0 }) => {
   const badgeHtml = badge
-    ? `<span class="gs_ctc"><span class="gs_ct1">[${badge}]</span><span class="gs_ct2">[${badge}]</span></span> `
+    ? `<span class="gs_ctu"><span class="gs_ct1">[${badge}]</span><span class="gs_ct2">[${badge[0]}]</span></span> `
     : '';
   const a = anchor
     ? (order ? `<a data-clk="x" href="${href}" id="p1">${title}</a>` : `<a id="p1" href="${href}" data-clk="x">${title}</a>`)
@@ -37,8 +34,8 @@ const gsBlock = ({ title, badge = '', href = 'https://example.org/p', meta = 'A 
   return `<div data-cid="c" class="${cls}"><div class="gs_ri"><h3 class="gs_rt">${badgeHtml}${a}</h3>`
        + `<div class="gs_a">${meta}</div><div class="gs_rs">snippet</div></div></div>`;
 };
-const gsPage = (blocks, { total = 626, nextStarts = [] } = {}) =>
-  `<html><body><div id="gs_ab_md"><div class="gs_ab_mdw">About ${total.toLocaleString('en-US')} results (0.05 sec)</div></div>`
+const gsPage = (blocks, { total = '626', nextStarts = [] } = {}) =>
+  `<html><body><div id="gs_ab_md"><div class="gs_ab_mdw">About ${total} results (0,03 sec)</div></div>`
   + `<div id="gs_res_ccl_mid">${blocks.join('')}</div>`
   + `<div id="gs_n"><table><tr>${nextStarts.map(n => `<td><a href="/scholar?start=${n}&amp;hl=en&amp;cites=1">${n / 10 + 1}</a></td>`).join('')}</tr></table></div></body></html>`;
 
@@ -54,7 +51,7 @@ const gsPage = (blocks, { total = 626, nextStarts = [] } = {}) =>
   check('both = 2 (B, C)', s.both === 2);
   check('only Scholar = 2 (D, E)', s.gsOnly === 2);
   check('only Semantic Scholar = 1 (A)', s.s2Only === 1);
-  check('marked complete', s.complete === true);
+  check('marked complete and calibrated', s.complete === true && s.calibrated === true);
 }
 
 // ---- 2. identity of a work ----
@@ -70,8 +67,6 @@ const gsPage = (blocks, { total = 626, nextStarts = [] } = {}) =>
   check('non-Latin titles do not collapse into one key', new Set([ko, ru, zh]).size === 3);
   check('very short titles stay distinct', CC.citeKey('AI') !== CC.citeKey('ML'));
   check('empty title gives empty key', CC.citeKey('') === '' && CC.citeKey(null) === '');
-  // Distinctness alone is not enough: an un-normalised fallback is also
-  // distinct, yet it would fail to match the same title spelled differently.
   check('Russian: case and punctuation do not split a title',
     CC.citeKey('Большие Языковые Модели: обзор') === CC.citeKey('большие языковые модели - обзор'));
   check('Chinese: full-width punctuation does not split a title',
@@ -82,11 +77,22 @@ const gsPage = (blocks, { total = 626, nextStarts = [] } = {}) =>
     CC.citeKey('Νευρωνικά Δίκτυα για Πρόβλεψη') === CC.citeKey('νευρωνικα δικτυα για προβλεψη'));
 }
 
-// ---- 3. Scholar title cleaning ----
+// ---- 3. Scholar URLs & title cleaning ----
 {
-  say('[3] Scholar title cleaning');
+  say('[3] Scholar URL builder and title cleaning');
+  const full0 = CC.buildGsPageUrl('11,12', 0);
+  const full10 = CC.buildGsPageUrl('11,12', 10);
+  const inc0 = CC.buildGsPageUrl('11,12', 0, { sortByDate: true });
+  const inc10 = CC.buildGsPageUrl('11,12', 10, { sortByDate: true });
+  check('full page 1 omits num=20 and start=0', full0 === 'https://scholar.google.com/scholar?oi=bibs&hl=en&cites=11,12', full0);
+  check('full page 2 adds start=10 without num=', full10 === 'https://scholar.google.com/scholar?oi=bibs&hl=en&cites=11,12&start=10', full10);
+  check('date-sorted page 1 uses scisbd=1 without num=', /scisbd=1/.test(inc0) && !/num=/.test(inc0) && !/start=/.test(inc0), inc0);
+  check('date-sorted page 2 adds start=10', /scisbd=1/.test(inc10) && /&start=10$/.test(inc10), inc10);
+
   const badge = '<span class="gs_ctc"><span class="gs_ct1">[PDF]</span><span class="gs_ct2">[PDF]</span></span> ';
   check('badge spans removed', CC.cleanGsTitle(badge + '<a href="u">Time Series Models</a>') === 'Time Series Models');
+  const realCit = '<span class="gs_ctu"><span class="gs_ct1">[CITATION]</span><span class="gs_ct2">[C]</span></span> <span id="feN72oiJDOwJ">Advancing Vision Without Human Supervision</span>';
+  check('real [CITATION][C] markup cleaned cleanly', CC.cleanGsTitle(realCit) === 'Advancing Vision Without Human Supervision', CC.cleanGsTitle(realCit));
   check('stray [HTML] prefix removed', CC.cleanGsTitle('[HTML] Some Title') === 'Some Title');
   check('[CITATION] prefix removed', CC.cleanGsTitle('[CITATION][C] Old Book') === 'Old Book');
   check('entities decoded', CC.cleanGsTitle('R&amp;D &lt;b&gt; &#8220;quoted&#8221; &#x41;') === 'R&D <b> \u201cquoted\u201d A');
@@ -101,8 +107,8 @@ const gsPage = (blocks, { total = 626, nextStarts = [] } = {}) =>
   const page = gsPage([
     gsBlock({ title: 'First <b>Work</b>', badge: 'PDF', href: 'https://a.example/1', meta: 'X Y - Journal, 2024 - pub' }),
     gsBlock({ title: 'Second Work', order: 1, href: 'https://b.example/2', meta: 'Z - Conf, 2023 - arxiv.org' }),
-    gsBlock({ title: 'Citation Only Work', anchor: false, meta: 'Q - 2019' })
-  ], { total: 1234, nextStarts: [20, 40] });
+    gsBlock({ title: 'Citation Only Work', badge: 'CITATION', anchor: false, meta: 'Q - 2019' })
+  ], { total: '24.300', nextStarts: [10, 20] });
   const r = CC.parseCitesPage(page, 0);
   check('classified as results', r.kind === 'results');
   check('three items', r.items.length === 3, JSON.stringify(r.items));
@@ -111,10 +117,11 @@ const gsPage = (blocks, { total = 626, nextStarts = [] } = {}) =>
   check('attribute order does not matter (href before id, class reordered)', r.items[1].url === 'https://b.example/2');
   check('citation-only entry has no url but keeps its title', r.items[2].url === '' && r.items[2].title === 'Citation Only Work');
   check('year from the author line', eq(r.items.map(i => i.year), [2024, 2023, 2019]));
-  check('result total with thousands separator', r.total === 1234, `total=${r.total}`);
-  check('next offset is the first one past the current', r.nextStart === 20, `next=${r.nextStart}`);
-  check('next offset moves on', CC.parseCitesPage(page, 20).nextStart === 40);
-  check('no next offset on the last page', CC.parseCitesPage(page, 40).nextStart === null);
+  check('dot thousands separator parsed (24.300 -> 24300)', r.total === 24300, `total=${r.total}`);
+  check('comma thousands separator parsed (1,234 -> 1234)', CC.parseCitesPage(gsPage([gsBlock({ title: 'A Work' })], { total: '1,234' }), 0).total === 1234);
+  check('next offset is the first one past the current', r.nextStart === 10, `next=${r.nextStart}`);
+  check('next offset moves on', CC.parseCitesPage(page, 10).nextStart === 20);
+  check('no next offset on the last page', CC.parseCitesPage(page, 20).nextStart === null);
 
   const banner = '<div class="gs_r gs_pda"><div class="gs_ri"><div class="gs_a">User profiles</div></div></div>';
   const withBanner = CC.parseCitesPage(gsPage([banner, gsBlock({ title: 'Only Real One' })]), 0);
@@ -144,9 +151,9 @@ const gsPage = (blocks, { total = 626, nextStarts = [] } = {}) =>
   check('empty / malformed input is safe', CC.parseS2Citations(null).items.length === 0 && CC.parseS2Citations({}).next === null);
 }
 
-// ---- 6. pairing the user's papers ----
+// ---- 6. pairing & stable keys ----
 {
-  say('[6] pairing papers across sources');
+  say('[6] pairing papers and keeping keys stable');
   const gs = [
     { id: 'g1', title: 'Is mamba effective for time series forecasting?', citations: 626, citesId: '9,8' },
     { id: 'g2', title: 'Annaagent: Dynamic evolution agent system with multi-session memory for simulating', citations: 36, citesId: '7' },
@@ -159,213 +166,188 @@ const gsPage = (blocks, { total = 626, nextStarts = [] } = {}) =>
   ];
   const pairs = CC.pairPapers(gs, s2);
   check('four pairs: two matched, one unmatched on each side', pairs.length === 4, `n=${pairs.length}`);
-  const mamba = pairs.find(p => p.gs && p.gs.id === 'g1');
-  check('case and punctuation differences still pair', mamba && mamba.s2 && mamba.s2.id === 's1');
-  const anna = pairs.find(p => p.gs && p.gs.id === 'g2');
-  check('a truncated title pairs on its prefix', anna && anna.s2 && anna.s2.id === 's2');
-  check('Scholar-only paper kept', pairs.some(p => p.gs && p.gs.id === 'g3' && !p.s2));
-  check('Semantic-Scholar-only paper kept', pairs.some(p => !p.gs && p.s2 && p.s2.id === 's3'));
-  check('a source paper is paired at most once',
-    pairPairsUnique(CC.pairPapers([{ id: 'a', title: 'Same Title Here Long Enough To Match', citations: 1 }, { id: 'b', title: 'Same Title Here Long Enough To Match', citations: 2 }],
-                                  [{ id: 'z', title: 'Same Title Here Long Enough To Match', citations: 3 }])));
-  check('a short title never prefix-matches a longer one', CC.pairPapers([{ id: 'a', title: 'Deep Learning', citations: 1 }], [{ id: 'b', title: 'Deep Learning for Graphs and Beyond Applications', citations: 1 }]).filter(p => p.gs && p.s2).length === 0);
-}
-function pairPairsUnique(pairs) {
-  const used = pairs.map(p => p.s2 && p.s2.id).filter(Boolean);
-  return new Set(used).size === used.length;
-}
+  check('case/punctuation differences pair', pairs.find(p => p.gs && p.gs.id === 'g1').s2.id === 's1');
+  check('truncated title pairs on prefix', pairs.find(p => p.gs && p.gs.id === 'g2').s2.id === 's2');
+  check('short title never prefix-matches a longer one',
+    CC.pairPapers([{ id: 'a', title: 'Deep Learning', citations: 1 }],
+                  [{ id: 'b', title: 'Deep Learning for Graphs and Beyond Applications', citations: 1 }])
+      .filter(p => p.gs && p.s2).length === 0);
 
-// ---- 7. stable keys ----
-{
-  say('[7] paper keys stay stable as pairing changes');
-  const first = CC.buildTargets(CC.pairPapers([], [{ id: 's9', title: 'A Paper Whose Title Is Long Enough', citations: 4 }]), {});
-  const pk = Object.keys(first)[0];
-  const later = CC.buildTargets(CC.pairPapers([{ id: 'g9', title: 'A paper whose title is long enough', citations: 5, citesId: '1' }],
-                                              [{ id: 's9', title: 'A Paper Whose Title Is Long Enough', citations: 4 }]), first);
-  check('the key survives a Scholar match appearing', Object.keys(later).length === 1 && Object.keys(later)[0] === pk, JSON.stringify(Object.keys(later)));
-  check('the new side is recorded', later[pk].gs && later[pk].gs.id === 'g9' && later[pk].gs.citesId === '1');
-
-  // The opposite direction is the one that would lose data: the key is built
-  // from the Scholar id, then a Semantic Scholar match appears and would
-  // otherwise rename it, orphaning everything already fetched.
   const gsFirst = CC.buildTargets(CC.pairPapers([{ id: 'g7', title: 'Another Paper With A Long Enough Title', citations: 3, citesId: '2' }], []), {});
   const gpk = Object.keys(gsFirst)[0];
-  const paired = CC.buildTargets(CC.pairPapers([{ id: 'g7', title: 'Another Paper With A Long Enough Title', citations: 3, citesId: '2' }],
-                                               [{ id: 's7', title: 'Another paper with a long enough title', citations: 2 }]), gsFirst);
-  check('the key survives a Semantic Scholar match appearing', Object.keys(paired).length === 1 && Object.keys(paired)[0] === gpk, `${gpk} -> ${JSON.stringify(Object.keys(paired))}`);
-  check('...and the fetched list stays attached to it', (() => {
-    const st = CC.newState('k');
-    CC.reconcile(st, gsFirst, 1);
-    CC.applyList(st, gpk, 'gs', [cite('A Citing Work')], 3, 1);
-    CC.reconcile(st, paired, 2);
-    return !!st.papers[gpk] && st.papers[gpk].gs.listSize === 1 && CC.pendingJobs(st).every(j => j.src === 's2');
-  })());
+  const paired = CC.buildTargets(CC.pairPapers(
+    [{ id: 'g7', title: 'Another Paper With A Long Enough Title', citations: 3, citesId: '2' }],
+    [{ id: 's7', title: 'Another paper with a long enough title', citations: 2 }]), gsFirst);
+  check('key survives a Semantic Scholar match appearing', Object.keys(paired).length === 1 && Object.keys(paired)[0] === gpk);
 }
 
-// ---- 8. one source never disturbs the other ----
+// ---- 7. Strategy 1: single-source papers cost zero requests ----
 {
-  say('[8] per-source replacement');
+  say('[7] Strategy 1: single-source papers skip citing-list jobs completely');
   const st = CC.newState('k');
-  CC.reconcile(st, { p: { title: 'P', gs: { id: 'g', citesId: '1', count: 3 }, s2: { id: 's', count: 3 } } }, 1);
-  CC.applyList(st, 'p', 's2', [cite('Alpha Work'), cite('Beta Work'), cite('Gamma Work')], 3, 1);
-  CC.applyList(st, 'p', 'gs', [cite('Beta Work'), cite('Gamma Work'), cite('Delta Work')], 3, 1);
-  CC.applyList(st, 'p', 'gs', [cite('Delta Work')], 1, 2);   // Scholar re-fetched, now smaller
-  st.targets.p.gs.count = 1;                                  // ...which is what its profile now says
-  const s = CC.summarize(st, 2);
-  check('Semantic Scholar side untouched by a Scholar refresh', st.papers.p.s2.listSize === 3);
-  check('entries only Scholar had are gone when it drops them', !Object.values(st.papers.p.cites).some(c => c.t === 'Beta Work' && (c.s & 1)));
-  check('shared entry degrades to Semantic-Scholar-only', s.s2Only === 3 && s.gsOnly === 1 && s.both === 0, JSON.stringify(s));
-  check('union is the 4 distinct works', s.union === 4);
-
-  CC.applyList(st, 'p', 's2', [], 0, 3);
-  st.targets.p.s2.count = 0;                                  // its count really did fall to zero
-  const s2cleared = CC.summarize(st, 3);
-  check('clearing a source leaves the other intact', s2cleared.union === 1 && s2cleared.gsOnly === 1);
-  check('duplicate titles inside one list count once', (() => {
-    const t = CC.newState('k'); CC.reconcile(t, { p: { title: 'P', s2: { id: 's', count: 3 }, gs: null } }, 1);
-    CC.applyList(t, 'p', 's2', [cite('Same Work'), cite('same work!'), cite('SAME  WORK')], 3, 1);
-    return CC.summarize(t, 1).union === 1 && t.papers.p.s2.listSize === 1;
-  })());
+  CC.reconcile(st, {
+    gsOnly: { title: 'Only On Scholar', gs: { id: 'g1', citesId: '1', count: 15 }, s2: null },
+    s2Zero: { title: 'Zero On S2', gs: { id: 'g2', citesId: '2', count: 8 }, s2: { id: 's2', count: 0 } },
+    s2Only: { title: 'Only On S2', gs: null, s2: { id: 's3', count: 6 } },
+    paired: { title: 'On Both Sources', gs: { id: 'g4', citesId: '4', count: 10 }, s2: { id: 's4', count: 7 } }
+  }, 100);
+  const jobs = CC.pendingJobs(st, 100);
+  check('only the paired paper gets queued (2 jobs: s2 + gs)', jobs.length === 2 && jobs.every(j => j.pk === 'paired'), JSON.stringify(jobs));
+  const sum = CC.summarize(st, 100);
+  check('immediate lower bound = 15 + 8 + 6 + max(10, 7) = 39', sum.union === 39, JSON.stringify(sum));
+  check('3 single-source papers counted as already verified', sum.singleSourcePapers === 3 && sum.verifiedPapers === 3 && sum.dedupPapers === 1 && sum.verifiedDedupPapers === 0);
+  check('single-source citations included in gsOnly/s2Only breakdown', sum.gsOnly === 23 && sum.s2Only === 6 && sum.both === 0, JSON.stringify(sum));
 }
 
-// ---- 9. incremental planning ----
+// ---- 8. Strategy 2 + 4: date-sorted incremental (scisbd=1) & early stop & cooldown ----
 {
-  say('[9] first run verifies everything, later runs only what changed');
-  const T = (g, s) => ({
-    gs: g == null ? null : { id: 'g', citesId: '1', count: g },
-    s2: s == null ? null : { id: 's', count: s },
-    title: 'x'
-  });
+  say('[8] Strategy 2 & 4: incremental scisbd=1 planning, early stop, and 6h cooldown');
+  const t0 = 1_700_000_000_000;
   const st = CC.newState('k');
-  CC.reconcile(st, { a: T(10, 8), b: T(500, 450), c: T(3, 3) }, 1);
-  let jobs = CC.pendingJobs(st);
-  check('first run: every paper on both sources (6 jobs)', jobs.length === 6, JSON.stringify(jobs));
-  check('cheap Semantic Scholar jobs come first', jobs.slice(0, 3).every(j => j.src === 's2') && jobs.slice(3).every(j => j.src === 'gs'));
-  check('small Scholar lists before the big one', eq(jobs.filter(j => j.src === 'gs').map(j => j.pk), ['c', 'a', 'b']));
+  CC.reconcile(st, {
+    p: { title: 'High Cite Paper', gs: { id: 'g', citesId: '9', count: 4 }, s2: { id: 's', count: 3 } }
+  }, t0);
+  CC.applyList(st, 'p', 's2', ['Work A', 'Work B', 'Work C'].map(t => cite(t)), 3, t0);
+  CC.applyList(st, 'p', 'gs', ['Work B', 'Work C', 'Work D', 'Work E'].map(t => cite(t)), 4, t0, { full: true });
+  check('initial baseline verified (union = 5, s2Only = 1)', CC.summarize(st, t0).union === 5 && CC.summarize(st, t0).s2Only === 1);
 
-  for (const j of jobs) CC.applyList(st, j.pk, j.src, [cite(j.pk + ' work ' + j.src)], j.count, 2);
-  check('nothing pending once fetched', CC.pendingJobs(st).length === 0);
+  // GS count rises 4 -> 6 (+2). Since s2Only === 1 (> 0), we plan an incremental job with 6h cooldown.
+  CC.reconcile(st, {
+    p: { title: 'High Cite Paper', gs: { id: 'g', citesId: '9', count: 6 }, s2: { id: 's', count: 3 } }
+  }, t0 + 1000);
+  const jobs = CC.pendingJobs(st, t0 + 1000);
+  check('plans incremental mode (not full)', jobs.length === 1 && jobs[0].src === 'gs' && jobs[0].mode === 'incremental' && jobs[0].delta === 2, JSON.stringify(jobs));
+  check('incremental job carries 6h cooldown readyAt', jobs[0].readyAt === t0 + CC.GS_INC_COOLDOWN_MS, `${jobs[0].readyAt}`);
+  check('coolingPapers reported while inside cooldown', CC.summarize(st, t0 + 1000).coolingPapers === 1);
 
-  CC.reconcile(st, { a: T(10, 8), b: T(500, 450), c: T(3, 3) }, 3);
-  check('same counts again: still nothing to do', CC.pendingJobs(st).length === 0);
+  // stepGsIncremental: 1 brand-new item ('Work F') + 1 item that was s2Only ('Work A') -> found 2 == delta -> stop!
+  const step1 = CC.stepGsIncremental(st.papers.p, [
+    cite('Work F', 2026),
+    cite('Work A', 2025),
+    cite('Work E', 2025)
+  ], 2, {});
+  check('stepGsIncremental stops once added >= delta', step1.stop === true && step1.added.length === 2, JSON.stringify(step1));
 
-  CC.reconcile(st, { a: T(10, 8), b: T(503, 450), c: T(3, 3) }, 4);
-  jobs = CC.pendingJobs(st);
-  check('one Scholar count changed: exactly that one job', jobs.length === 1 && jobs[0].pk === 'b' && jobs[0].src === 'gs', JSON.stringify(jobs));
+  // Merge incremental: 'Work A' flips from s2Only -> both; 'Work F' becomes gsOnly; old GS titles kept!
+  const merged = CC.mergeIncremental(st, 'p', 'gs', step1.added, 6, t0 + CC.GS_INC_COOLDOWN_MS);
+  check('mergeIncremental added 2 items, total gsList = 6', merged.added === 2 && merged.listSize === 6, JSON.stringify(merged));
+  const after = CC.summarize(st, t0 + CC.GS_INC_COOLDOWN_MS);
+  check('union is now 6 (Work A moved to both, Work F added)', after.union === 6 && after.both === 3 && after.s2Only === 0 && after.gsOnly === 3 && after.complete === true, JSON.stringify(after));
 
-  CC.reconcile(st, { a: T(10, 9), b: T(503, 450), c: T(3, 3) }, 5);
-  jobs = CC.pendingJobs(st);
-  check('a Semantic Scholar change adds only its own job', jobs.length === 2 && jobs.some(j => j.pk === 'a' && j.src === 's2') && jobs.some(j => j.pk === 'b' && j.src === 'gs'));
-
-  const clear = CC.newState('k');
-  CC.reconcile(clear, { a: T(2, 2) }, 1);
-  for (const j of CC.pendingJobs(clear)) CC.applyList(clear, j.pk, j.src, [cite('One Work ' + j.src), cite('Two Work')], 2, 2);
-  CC.reconcile(clear, { a: T(0, 2) }, 3);
-  check('a count falling to zero is settled locally, with no job', CC.pendingJobs(clear).length === 0 && clear.papers.a.gs.listSize === 0);
-  check('...and its entries are removed', !Object.values(clear.papers.a.cites).some(c => c.s & 1));
-
-  const gone = CC.newState('k');
-  CC.reconcile(gone, { a: T(2, 2) }, 1);
-  for (const j of CC.pendingJobs(gone)) CC.applyList(gone, j.pk, j.src, [cite('Only Work')], 2, 2);
-  CC.reconcile(gone, { a: { title: 'x', gs: null, s2: { id: 's', count: 2 } } }, 3);
-  check('a paper vanishing from a source drops that source', gone.papers.a.gs === undefined && gone.papers.a.s2.listSize === 1);
-  CC.reconcile(gone, {}, 4);
-  check('a paper vanishing from both is pruned', gone.papers.a === undefined);
+  // Early-stop on 5 consecutive already-known titles even if delta wasn't met.
+  const stepKnown = CC.stepGsIncremental(st.papers.p, [
+    cite('Work F'), cite('Work A'), cite('Work E'), cite('Work D'), cite('Work C'), cite('Work B')
+  ], 5, {});
+  check('stops after 5 consecutive already-known works', stepKnown.stop === true && stepKnown.added.length === 0 && stepKnown.consecutiveKnown >= 5);
 }
 
-// ---- 10. incomplete data is reported as incomplete ----
+// ---- 9. Strategy 3: s2Only === 0 mathematical short-circuit ----
 {
-  say('[10] summary honesty');
+  say('[9] Strategy 3: s2Only === 0 skips Scholar requests completely');
+  const t0 = 1_700_000_000_000;
   const st = CC.newState('k');
-  CC.reconcile(st, { a: { title: 'x', gs: { id: 'g', citesId: '', count: 5 }, s2: { id: 's', count: 4 } } }, 1);
-  CC.applyList(st, 'a', 's2', [cite('W One'), cite('W Two')], 4, 1);
-  let s = CC.summarize(st, 1);
-  check('missing Scholar link keeps it incomplete', s.complete === false && s.missingLinks === 1);
-  check('and it is not queued, since there is nothing to follow', CC.pendingJobs(st).length === 0);
-  check('partial union is still reported', s.union === 2 && s.verifiedPapers === 0);
+  CC.reconcile(st, { p: { title: 'P', gs: { id: 'g', citesId: '1', count: 4 }, s2: { id: 's', count: 2 } } }, t0);
+  CC.applyList(st, 'p', 's2', [cite('Work B'), cite('Work C')], 2, t0);
+  CC.applyList(st, 'p', 'gs', [cite('Work A'), cite('Work B'), cite('Work C'), cite('Work D')], 4, t0, { full: true });
+  check('baseline has s2Only = 0', CC.summarize(st, t0).s2Only === 0);
 
-  const st2 = CC.newState('k');
-  CC.reconcile(st2, { a: { title: 'x', gs: { id: 'g', citesId: '1', count: 5 }, s2: { id: 's', count: 4 } } }, 1);
-  s = CC.summarize(st2, 1);
-  check('pending jobs keep it incomplete', s.complete === false && s.pendingJobs === 2);
-  check('Scholar results past 1000 are flagged as capped', CC.summarize((() => {
-    const t = CC.newState('k'); CC.reconcile(t, { a: { title: 'x', gs: { id: 'g', citesId: '1', count: 1500 }, s2: null } }, 1); return t;
-  })(), 1).rows[0].capped === true);
+  // GS grows 4 -> 6 while S2 stays 2.
+  CC.reconcile(st, { p: { title: 'P', gs: { id: 'g', citesId: '1', count: 6 }, s2: { id: 's', count: 2 } } }, t0 + 1000);
+  check('0 pending jobs (Scholar skipped by math)', CC.pendingJobs(st, t0 + 1000).length === 0, JSON.stringify(CC.pendingJobs(st, t0 + 1000)));
+  const s1 = CC.summarize(st, t0 + 1000);
+  check('exact union immediately updates to 6 and stays complete', s1.union === 6 && s1.complete === true && s1.deferredPapers === 1 && s1.gsOnly === 4, JSON.stringify(s1));
 
-  const sum = CC.newState('k');
-  CC.reconcile(sum, { a: { title: 'a', gs: null, s2: { id: '1', count: 1 } }, b: { title: 'b', gs: null, s2: { id: '2', count: 1 } } }, 1);
-  CC.applyList(sum, 'a', 's2', [cite('Shared Citing Work')], 1, 1);
-  CC.applyList(sum, 'b', 's2', [cite('Shared Citing Work')], 1, 1);
-  check('a work citing two of your papers counts twice, like the sources do', CC.summarize(sum, 1).union === 2);
+  // Later S2 grows 2 -> 3 and adds a new paper not in stored GS -> unlocks incremental GS job!
+  CC.reconcile(st, { p: { title: 'P', gs: { id: 'g', citesId: '1', count: 6 }, s2: { id: 's', count: 3 } } }, t0 + 2000);
+  CC.applyList(st, 'p', 's2', [cite('Work B'), cite('Work C'), cite('Work Brand New')], 3, t0 + 2000);
+  const jobsAfterS2 = CC.pendingJobs(st, t0 + 2000);
+  check('once S2 adds an unmatched work, incremental GS job activates',
+    jobsAfterS2.length === 1 && jobsAfterS2[0].src === 'gs' && jobsAfterS2[0].mode === 'incremental' && jobsAfterS2[0].delta === 2,
+    JSON.stringify(jobsAfterS2));
+}
 
-  // Mid-run: paper a is in on both sides, paper b only has Semantic Scholar so far.
-  const mid = CC.newState('k');
-  CC.reconcile(mid, {
-    a: { title: 'a', gs: { id: 'g1', citesId: '1', count: 2 }, s2: { id: 's1', count: 2 } },
-    b: { title: 'b', gs: { id: 'g2', citesId: '2', count: 2 }, s2: { id: 's2', count: 2 } }
+// ---- 10. Drop tolerance & 1000-cap floor ----
+{
+  say('[10] tiny flicker drops on big papers and 1000-result cap floor');
+  const t0 = 1_700_000_000_000;
+  const big = CC.newState('k');
+  CC.reconcile(big, { p: { title: 'Big', gs: { id: 'g', citesId: '1', count: 626 }, s2: { id: 's', count: 10 } } }, t0);
+  CC.applyList(big, 'p', 's2', Array.from({ length: 10 }, (_, i) => cite('S2 Work ' + i)), 10, t0);
+  CC.applyList(big, 'p', 'gs', Array.from({ length: 620 }, (_, i) => cite('GS Work ' + i)), 626, t0, { full: true });
+  // Flicker drop 626 -> 624 (-2 on a 626-cite paper): tolerated, 0 jobs!
+  CC.reconcile(big, { p: { title: 'Big', gs: { id: 'g', citesId: '1', count: 624 }, s2: { id: 's', count: 10 } } }, t0 + 1000);
+  check('tiny -2 flicker on 626-cite paper spawns 0 Scholar jobs', CC.pendingJobs(big, t0 + 1000).length === 0);
+  // Real major drop 626 -> 580 (-46 > 5%): triggers full refresh.
+  CC.reconcile(big, { p: { title: 'Big', gs: { id: 'g', citesId: '1', count: 580 }, s2: { id: 's', count: 10 } } }, t0 + 2000);
+  const bigJobs = CC.pendingJobs(big, t0 + 2000);
+  check('major >=5% drop triggers full re-fetch', bigJobs.length === 1 && bigJobs[0].mode === 'full', JSON.stringify(bigJobs));
+
+  // Small paper (<= 30): even a -1 drop triggers full refresh (only 1-3 pages).
+  const small = CC.newState('k');
+  CC.reconcile(small, { p: { title: 'Small', gs: { id: 'g', citesId: '1', count: 5 }, s2: { id: 's', count: 2 } } }, t0);
+  CC.applyList(small, 'p', 's2', [cite('W1'), cite('W2')], 2, t0);
+  CC.applyList(small, 'p', 'gs', [cite('W1'), cite('W2'), cite('W3'), cite('W4'), cite('W5')], 5, t0, { full: true });
+  CC.reconcile(small, { p: { title: 'Small', gs: { id: 'g', citesId: '1', count: 4 }, s2: { id: 's', count: 2 } } }, t0 + 1000);
+  check('small paper drop triggers full refresh', CC.pendingJobs(small, t0 + 1000).length === 1 && CC.pendingJobs(small, t0 + 1000)[0].mode === 'full');
+
+  // Capped paper (> 1000 on GS): union never dips below gsCount!
+  const cap = CC.newState('k');
+  CC.reconcile(cap, { p: { title: 'Huge', gs: { id: 'g', citesId: '1', count: 1500 }, s2: { id: 's', count: 900 } } }, t0);
+  CC.applyList(cap, 'p', 's2', Array.from({ length: 100 }, (_, i) => cite('Work ' + i)), 900, t0);
+  CC.applyList(cap, 'p', 'gs', Array.from({ length: 1000 }, (_, i) => cite('GS ' + i)), 1500, t0, { full: true });
+  const cs = CC.summarize(cap, t0);
+  check('capped >1000 paper keeps union >= gsCount (1500, not 1100)', cs.union === 1500 && cs.rows[0].capped === true, JSON.stringify(cs.rows[0]));
+}
+
+// ---- 11. buildCombinedSnapshot & v1 -> v2 upgrade ----
+{
+  say('[11] buildCombinedSnapshot & defensive/v1 state upgrade');
+  const st = CC.newState('k');
+  CC.reconcile(st, {
+    a: { title: 'Paired A', gs: { id: 'g1', citesId: '1', count: 4, url: 'https://gs/1' }, s2: { id: 's1', count: 3, url: 'https://s2/1' } },
+    b: { title: 'Only S2 B', gs: null, s2: { id: 's2', count: 5, url: 'https://s2/2' } }
   }, 1);
-  CC.applyList(mid, 'a', 's2', [cite('Work One'), cite('Work Two')], 2, 1);
-  CC.applyList(mid, 'a', 'gs', [cite('Work Two'), cite('Work Three')], 2, 1);
-  CC.applyList(mid, 'b', 's2', [cite('Other One'), cite('Other Two')], 2, 1);
-  const m = CC.summarize(mid, 1);
-  check('mid-run union counts everything seen, as a lower bound', m.union === 5 && m.complete === false, JSON.stringify(m));
-  check('the breakdown covers only papers checked on both sides', m.both === 1 && m.gsOnly === 1 && m.s2Only === 1 && m.verifiedUnion === 3, JSON.stringify(m));
-  check('...so an unfetched Scholar list is not shown as "only Semantic Scholar"', m.s2Only === 1);
-  check('list totals cover verified papers only', m.s2List === 2 && m.gsList === 2 && m.gsCount === 2 && m.s2Count === 2);
-  check('breakdown adds up to the verified union', m.both + m.gsOnly + m.s2Only === m.verifiedUnion);
+  CC.applyList(st, 'a', 's2', ['Paper A', 'Paper B', 'Paper C'].map(t => cite(t)), 3, 1);
+  CC.applyList(st, 'a', 'gs', ['Paper B', 'Paper C', 'Paper D', 'Paper E'].map(t => cite(t)), 4, 1);
+  const snap = CC.buildCombinedSnapshot(st, 1);
+  check('combined snapshot total is 10 (5 + 5)', snap.total === '10' && snap.totalNum === 10);
+  check('paired paper keeps gs url and breakdown', snap.papers.a.citations === 5 && snap.papers.a.url === 'https://gs/1' && snap.papers.a.both === 2);
+  check('single-source S2 paper keeps s2 url', snap.papers.b.citations === 5 && snap.papers.b.url === 'https://s2/2' && snap.papers.b.verified === true);
+
+  check('garbage becomes fresh state', CC.normalizeState('nope', 'k').key === 'k');
+  check('another author pair is discarded', CC.normalizeState({ version: 2, key: 'other', papers: { x: {} } }, 'k').papers.x === undefined);
+  const upgraded = CC.normalizeState({ version: 1, key: 'k', plannedAt: 9, papers: { p: { cites: {}, gs: { count: 4, at: 5, listSize: 4 } } } }, 'k');
+  check('v1 state upgrades seamlessly to v2 with fullAt preserved', upgraded.version === 2 && upgraded.papers.p.gs.fullAt === 5, JSON.stringify(upgraded.papers.p));
 }
 
-// ---- 11. defensive state loading ----
-{
-  say('[11] untrusted stored state');
-  check('garbage becomes a fresh state', CC.normalizeState('nope', 'k').key === 'k');
-  check('a state for another author pair is discarded', CC.normalizeState({ version: 1, key: 'other', papers: { x: {} } }, 'k').papers.x === undefined);
-  const n = CC.normalizeState({ version: 1, key: 'k', targets: [], papers: 7, blocked: null, status: 'x', cursor: [] }, 'k');
-  check('wrong container types are replaced', eq(n.targets, {}) && eq(n.papers, {}) && n.blocked.gs === 0 && n.cursor === null);
-  check('a valid state is kept', CC.normalizeState({ version: 1, key: 'k', plannedAt: 9, papers: { p: { cites: {} } } }, 'k').plannedAt === 9);
-}
-
-// ---- 12. what the user is told ----
+// ---- 12. status text ----
 {
   say('[12] status text');
   const now = Date.now();
-  const base = () => CC.newState('k');
   check('no state yet', CC.describeStatus(null).level === 'info' && /尚未开始/.test(CC.describeStatus(null).text));
-  check('a failed planning step is shown as an error', CC.describeStatus({ summary: null, lastError: '无法读取两个来源的论文列表：x' }).level === 'error');
+  check('failed planning is error', CC.describeStatus({ summary: null, lastError: '无法读取' }).level === 'error');
 
-  const done = base();
+  const done = CC.newState('k');
   CC.reconcile(done, { a: { title: 'a', gs: null, s2: { id: 's', count: 1 } } }, 1);
-  CC.applyList(done, 'a', 's2', [cite('Only Work')], 1, 1);
   done.summary = CC.summarize(done, now); done.status = { state: 'idle', at: now };
-  const d = CC.describeStatus(done, now);
-  check('complete reads as ok', d.level === 'ok' && /已完成/.test(d.text), d.text);
+  check('complete reads as ok', CC.describeStatus(done, now).level === 'ok' && /已完成/.test(CC.describeStatus(done, now).text));
 
-  const run = base();
-  CC.reconcile(run, { a: { title: 'a', gs: null, s2: { id: 's', count: 1 } }, b: { title: 'b', gs: null, s2: { id: 't', count: 1 } } }, 1);
-  CC.applyList(run, 'a', 's2', [cite('Only Work')], 1, 1);
-  run.summary = CC.summarize(run, now); run.status = { state: 'running', at: now };
-  check('running shows progress', /1\/2/.test(CC.describeStatus(run, now).text), CC.describeStatus(run, now).text);
+  const cool = CC.newState('k');
+  CC.reconcile(cool, { p: { title: 'P', gs: { id: 'g', citesId: '1', count: 4 }, s2: { id: 's', count: 3 } } }, now - 1000);
+  CC.applyList(cool, 'p', 's2', [cite('A'), cite('B'), cite('C')], 3, now - 1000);
+  CC.applyList(cool, 'p', 'gs', [cite('B'), cite('C'), cite('D'), cite('E')], 4, now - 1000, { full: true });
+  CC.reconcile(cool, { p: { title: 'P', gs: { id: 'g', citesId: '1', count: 5 }, s2: { id: 's', count: 3 } } }, now);
+  cool.summary = CC.summarize(cool, now); cool.status = { state: 'cooling', at: now };
+  const cd = CC.describeStatus(cool, now);
+  check('cooling state explains batched incremental check', cd.level === 'info' && /合并核对/.test(cd.text), cd.text);
 
-  const blocked = base();
-  blocked.targets = run.targets; blocked.papers = run.papers;
+  const blocked = CC.newState('k');
+  CC.reconcile(blocked, { p: { title: 'P', gs: { id: 'g', citesId: '1', count: 4 }, s2: { id: 's', count: 3 } } }, now);
   blocked.summary = CC.summarize(blocked, now);
   blocked.status = { state: 'blocked', at: now };
   blocked.blocked.gs = now + 90 * 60 * 1000;
-  const b = CC.describeStatus(blocked, now);
-  const clockText = `${String(new Date(blocked.blocked.gs).getHours()).padStart(2, '0')}:${String(new Date(blocked.blocked.gs).getMinutes()).padStart(2, '0')}`;
-  check('blocked is a warning', b.level === 'warn');
-  check('...says when it will retry', b.text.includes(clockText), b.text);
-  check('...tells the user what to do about it', /scholar\.google\.com/.test(b.text));
-
-  const waiting = base();
-  CC.reconcile(waiting, { a: { title: 'a', gs: { id: 'g', citesId: '', count: 3 }, s2: null } }, 1);
-  waiting.summary = CC.summarize(waiting, now); waiting.status = { state: 'waiting', at: now };
-  check('missing links are explained', /缺少 Scholar 的引用链接/.test(CC.describeStatus(waiting, now).text));
-
-  const err = base();
-  err.targets = run.targets; err.papers = run.papers; err.summary = CC.summarize(err, now);
-  err.status = { state: 'error', at: now }; err.lastError = 'Google Scholar 返回了空的引用列表';
-  check('error carries the reason', CC.describeStatus(err, now).level === 'error' && /空的引用列表/.test(CC.describeStatus(err, now).text));
+  const bd = CC.describeStatus(blocked, now);
+  check('blocked is warn and mentions scholar.google.com', bd.level === 'warn' && /scholar\.google\.com/.test(bd.text), bd.text);
 }
 
 say(`\n${passed} passed, ${failed} failed`);

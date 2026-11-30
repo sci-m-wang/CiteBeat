@@ -1,0 +1,78 @@
+id: record-0015
+timestamp: 2026-11-30T05:30:00Z
+summary: >-
+  Refactored v0.3.6 cross-source deduplication from a standalone opt-in toggle
+  into a first-class "CiteBeat Combined" (source: 'combined') aggregation layer
+  sitting on top of Google Scholar and Semantic Scholar, producing the unified
+  CiteBeat citation count across the toolbar badge, popup, trend chart, period
+  growth list, share card, and homepage snapshot reporting. Added five concrete
+  Scholar request-reduction mechanisms verified against live Google Scholar HTML
+  in the user's Chrome browser: (1) skip single-source papers completely (0
+  citing-list requests when only one side has citations), (2) drop non-default
+  num=20 (which triggered /sorry/index in live testing) and use Scholar's native
+  date-sorted view (scisbd=1) with early stop (delta reached or 5 consecutive
+  already-known works, max 3 pages) for positive incremental updates after an
+  initial baseline scan, (3) mathematical short-circuit when s2Only === 0 so
+  Scholar-only growth takes 0 requests until S2 later adds an unmatched work,
+  (4) 6-hour per-paper incremental cooldown to coalesce rapid +1 updates plus
+  flicker-drop tolerance for large papers, and (5) immediate lower-bound display
+  max(GS, S2, |GS_list U S2_list|) with gentle background trickle (2 GS pages
+  per tick, 4.5-9s jitter, 90s tick gap) and an initial baseline calibration
+  guard so newly discovered historical S2-only citations do not masquerade as
+  brand-new period growth. Live browser testing also verified [CITATION][C]
+  title cleaning, dot-separated thousands counts (24.300), and native scisbd=1
+  date-sorted ordering on /scholar?cites= pages.
+participation_mode:
+  - architecture
+  - implementation
+  - verification
+  - testing
+participation_intensity: substantial
+autonomy_mode: human-directed
+artifacts:
+  - crosscheck.js
+  - background.js
+  - options/options.html
+  - options/options.js
+  - popup/popup.html
+  - popup/popup.css
+  - popup/popup.js
+  - share/share.js
+  - scripts/test_crosscheck.mjs
+  - scripts/test_crosscheck_flow.mjs
+  - scripts/render_ui.mjs
+  - README.md
+  - PRIVACY.md
+participants:
+  originators:
+    - wangm
+  reviewers:
+    - wangm
+  stewards:
+    - wangm
+  humans:
+    - wangm
+  agents:
+    - lumen
+provenance:
+  prompt_mode: summary
+  prompt_summary: >-
+    User requested replacing the separate cross-validation checkbox with a
+    unified "CiteBeat Combined" source option layering over Google Scholar and
+    Semantic Scholar, storing citing lists locally, and minimizing Scholar
+    requests on incremental updates; user also authorized live Chrome browser
+    testing of Google Scholar's cited-by pagination and date-sorting parameters.
+validation:
+  review_status: pending
+  validation_mode:
+    - live_browser_verification
+    - automated_checks
+    - visual_inspection
+  checks:
+    - live Chrome test on scholar.google.com/scholar?cites= confirmed num=20 triggers /sorry/index while default paging and scisbd=1 (Sort by date) both load cleanly, include [CITATION][C] items, and sort newest-first (8 days ago .. 348 days ago)
+    - node scripts/test_background.mjs (38 checks)
+    - node scripts/test_crosscheck.mjs (87 checks)
+    - node scripts/test_crosscheck_flow.mjs (63 checks)
+    - headless Chrome screenshots of popup and options inspected in calibrated and blocked/partial states
+  open_items:
+    - end-to-end unpacked reload in Chrome with the user's real author IDs before tagging and publishing GitHub Release v0.3.6

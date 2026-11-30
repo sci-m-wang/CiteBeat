@@ -1,9 +1,10 @@
 // background.js — service worker
-// Supports two sources: Google Scholar and Semantic Scholar.
+// Supports three sources: Google Scholar, Semantic Scholar, and CiteBeat
+// Combined (deduplicated union of both).
 // Tracks per-paper citations and surfaces papers with growth since baseline.
 
 const DEFAULT_SETTINGS = {
-  source: 'scholar',          // 'scholar' | 'semanticscholar'
+  source: 'scholar',          // 'scholar' | 'semanticscholar' | 'combined'
   scholarId: '',              // Google Scholar user id (user must set in options)
   semanticScholarId: '',      // Semantic Scholar author id (user must set in options)
   periodMinutes: 30,
@@ -20,9 +21,7 @@ const DEFAULT_SETTINGS = {
   githubRepo: '',
   githubBranch: 'main',
   githubPath: 'data/citations.json',
-  githubCommitMessage: 'chore(citebeat): update citation snapshot',
-  // --- Optional cross-source verification (Scholar x Semantic Scholar) ---
-  crossCheckEnabled: false    // off by default: it makes many extra requests
+  githubCommitMessage: 'chore(citebeat): update citation snapshot'
 };
 
 const HISTORY_LIMIT = 1000;
@@ -58,11 +57,10 @@ try {
 const CC_STORAGE_KEY = 'crossCheck';
 const CC_ALARM = 'crossCheckTick';
 const CC_S2_JOBS_PER_TICK = 4;                 // Semantic Scholar is an API: cheap
-const CC_GS_PAGES_PER_TICK = 3;                // Scholar search pages: expensive
-const CC_GS_PAGE_SIZE = 20;
-const CC_GS_PAGE_DELAY_MS = [3500, 7000];      // pause between Scholar pages
+const CC_GS_PAGES_PER_TICK = 2;                // Scholar search pages: gentle pacing
+const CC_GS_PAGE_DELAY_MS = [4500, 9000];      // pause between Scholar pages
 const CC_S2_DELAY_MS = 1500;
-const CC_TICK_GAP_MS = 60 * 1000;
+const CC_TICK_GAP_MS = 90 * 1000;
 const CC_GS_BACKOFF_HOURS = [2, 6, 24];        // grows with each consecutive block
 // A page we cannot read, or an empty list for a paper that has citations, looks
 // like a block in disguise or a markup change. Either way, asking again for the
@@ -70,11 +68,8 @@ const CC_GS_BACKOFF_HOURS = [2, 6, 24];        // grows with each consecutive bl
 // real block this does not escalate.
 const CC_GS_ODD_PAGE_COOLDOWN_MS = 30 * 60 * 1000;
 const CC_S2_BACKOFF_MS = 10 * 60 * 1000;
-const CC_GS_SEEN_TTL_MS = 6 * 60 * 60 * 1000;  // reuse Scholar counts this long
-const CC_S2_SEEN_TTL_MS = 10 * 60 * 1000;
 const CC_MAX_FAILURES = 3;
 const CC_FAILURE_PARK_MS = 6 * 60 * 60 * 1000;
-let ccRunning = false;
 
 // ---------- Storage helpers ----------
 async function ensureStorageSchema() {
@@ -386,14 +381,23 @@ function parseTotal(text) {
   return Number.isFinite(n) ? n : null;
 }
 function getActiveAuthorId(settings) {
-  return settings.source === 'semanticscholar' ? settings.semanticScholarId : settings.scholarId;
+  if (settings.source === 'semanticscholar') return settings.semanticScholarId;
+  if (settings.source === 'combined') {
+    return (settings.scholarId && settings.semanticScholarId)
+      ? `${settings.scholarId}|${settings.semanticScholarId}`
+      : '';
+  }
+  return settings.scholarId;
 }
 function getProfileUrl(settings) {
-  const id = getActiveAuthorId(settings);
-  if (!id) return '';
-  return settings.source === 'semanticscholar'
-    ? `https://www.semanticscholar.org/author/${encodeURIComponent(id)}`
-    : `https://scholar.google.com/citations?user=${encodeURIComponent(id)}`;
+  if (settings.source === 'semanticscholar') {
+    return settings.semanticScholarId
+      ? `https://www.semanticscholar.org/author/${encodeURIComponent(settings.semanticScholarId)}`
+      : '';
+  }
+  return settings.scholarId
+    ? `https://scholar.google.com/citations?user=${encodeURIComponent(settings.scholarId)}`
+    : '';
 }
 function computeHIndex(papers) {
   const counts = Object.values(papers || {})
@@ -573,6 +577,12 @@ async function updateCitations(opts = {}) {
     if (settings.source === 'semanticscholar') {
       if (!settings.semanticScholarId) throw new Error('未设置 Semantic Scholar 作者 ID，请在扩展选项页填写');
       result = await fetchSemanticScholar(settings.semanticScholarId);
+    } else if (settings.source === 'combined') {
+      if (!settings.scholarId || !settings.semanticScholarId) {
+        throw new Error('“CiteBeat 综合”来源需要同时填写 Google Scholar 和 Semantic Scholar 作者 ID');
+      }
+      if (!ccAvailable()) throw new Error('综合聚合模块未能加载');
+      result = await fetchCombined(settings, opts);
     } else {
       if (!settings.scholarId) throw new Error('未设置 Google Scholar user id，请在扩展选项页填写');
       result = await fetchScholar(settings.scholarId);
@@ -622,7 +632,7 @@ async function updateCitations(opts = {}) {
         updatedAt: now
       },
       lastUpdatedAt: now,
-      lastError: ''
+      lastError: result.partialWarning || ''
     };
     const previousKey = typeof prev.baselineKey === 'string' && prev.baselineKey.length > 0
       ? prev.baselineKey
@@ -644,7 +654,7 @@ async function updateCitations(opts = {}) {
     const changesSincePrevious = canComparePapers
       ? computePaperChanges(result.papers, prev.currentPapers)
       : null;
-    const nextHistory = maybeAppendHistory(prev.citationHistory, {
+    const historyEntry = {
       ts: now,
       total: totalNum,
       source: settings.source,
@@ -652,7 +662,9 @@ async function updateCitations(opts = {}) {
       trackingKey,
       paperCount,
       changesSincePrevious
-    });
+    };
+    if (settings.source === 'combined') historyEntry.calibrated = !!result.calibrated;
+    const nextHistory = maybeAppendHistory(prev.citationHistory, historyEntry);
     if (nextHistory.changed) {
       patch.citationHistory = nextHistory.items;
     }
@@ -706,14 +718,11 @@ async function updateCitations(opts = {}) {
     maybeReportSnapshot({ reason: 'scheduled' }).catch(err => {
       console.warn('[endpoint] scheduled report failed:', err);
     });
-    // Cross-verification is opt-in as well, and likewise must never turn a
-    // successful refresh into a failure. A list that looked partial is not a
-    // sound basis for deciding which papers changed.
-    if (paperCount > 0 && !suspiciousPaperList && ccConfigured(settings)) {
+    // In combined mode, kick the background deduplication worker whenever
+    // paired papers still need citing-list calibration or incremental sync.
+    if (paperCount > 0 && !suspiciousPaperList && ccConfigured(settings) && result.needTick) {
       const force = !!opts.crossCheckForce;
-      ccAfterRefresh(settings, result, { force })
-        .then(() => ccTick({ force }))
-        .catch(err => console.warn('[crosscheck] planning failed:', err));
+      ccTick({ force }).catch(err => console.warn('[crosscheck] tick failed:', err));
     }
     return true;
   } catch (err) {
@@ -769,7 +778,8 @@ async function buildSnapshot() {
     'baselinePapers',
     'baselineAt',
     'citationHistory',
-    'lastUpdatedAt'
+    'lastUpdatedAt',
+    CC_STORAGE_KEY
   ]);
 
   const trackingKey = getTrackingKey(settings);
@@ -811,6 +821,47 @@ async function buildSnapshot() {
     ? stored.metrics
     : null;
 
+  const provider = settings.source === 'semanticscholar'
+    ? 'semanticscholar'
+    : (settings.source === 'combined' ? 'combined' : 'scholar');
+  const sourceBlock = {
+    provider,
+    authorId,
+    profileUrl: getProfileUrl(settings),
+    fetchedAt: toIso(stored.lastUpdatedAt)
+  };
+  if (provider === 'combined') {
+    sourceBlock.sources = ['scholar', 'semanticscholar'];
+    sourceBlock.authorIds = {
+      scholar: settings.scholarId,
+      semanticscholar: settings.semanticScholarId
+    };
+    sourceBlock.profileUrls = {
+      scholar: `https://scholar.google.com/citations?user=${encodeURIComponent(settings.scholarId)}`,
+      semanticscholar: `https://www.semanticscholar.org/author/${encodeURIComponent(settings.semanticScholarId)}`
+    };
+  }
+
+  const metricsBlock = {
+    citations: totalNum,
+    hIndex: metrics ? metrics.hIndex : null,
+    i10Index: metrics ? metrics.i10Index : null,
+    paperCount: Object.keys(currentPapers).length
+  };
+  if (provider === 'combined' && ccAvailable() && stored[CC_STORAGE_KEY]) {
+    const cc = CrossCheck.normalizeState(stored[CC_STORAGE_KEY], ccKey(settings));
+    if (cc.summary && cc.summary.papers > 0) {
+      metricsBlock.breakdown = {
+        scholar: cc.summary.totalGsCount,
+        semanticscholar: cc.summary.totalS2Count,
+        shared: cc.summary.both,
+        scholarOnly: cc.summary.gsOnly,
+        semanticscholarOnly: cc.summary.s2Only,
+        complete: cc.summary.complete
+      };
+    }
+  }
+
   return {
     schema: SNAPSHOT_SCHEMA,
     schemaVersion: SNAPSHOT_SCHEMA_VERSION,
@@ -819,18 +870,8 @@ async function buildSnapshot() {
       name: 'CiteBeat',
       version: chrome.runtime.getManifest().version
     },
-    source: {
-      provider: settings.source === 'semanticscholar' ? 'semanticscholar' : 'scholar',
-      authorId,
-      profileUrl: getProfileUrl(settings),
-      fetchedAt: toIso(stored.lastUpdatedAt)
-    },
-    metrics: {
-      citations: totalNum,
-      hIndex: metrics ? metrics.hIndex : null,
-      i10Index: metrics ? metrics.i10Index : null,
-      paperCount: Object.keys(currentPapers).length
-    },
+    source: sourceBlock,
+    metrics: metricsBlock,
     period: {
       mode: settings.baselineMode,
       startedAt: toIso(stored.baselineAt),
@@ -1143,11 +1184,10 @@ async function ensureEndpointAlarm() {
   chrome.alarms.create(ENDPOINT_CHECK_ALARM, { periodInMinutes: ENDPOINT_CHECK_MINUTES });
 }
 
-// ---------- Cross-source citation verification ----------
-// crosscheck.js holds the pure logic (parsing, matching, planning). This part
-// fetches, paces, persists and schedules. Work is done in small batches from a
-// one-shot alarm rather than one long loop, so it survives the service worker
-// being stopped and never hammers a rate-limited site.
+// ---------- Combined source & incremental deduplication ----------
+// crosscheck.js holds the pure logic (parsing, matching, planning, projection).
+// This part fetches, paces, persists, projects the CiteBeat combined count back
+// into top-level storage, and schedules gentle background batches via alarms.
 
 class CcBlocked extends Error {
   constructor(src, message) { super(message); this.src = src; }
@@ -1155,7 +1195,7 @@ class CcBlocked extends Error {
 
 function ccAvailable() { return typeof CrossCheck !== 'undefined'; }
 function ccConfigured(settings) {
-  return ccAvailable() && !!settings.crossCheckEnabled && !!settings.scholarId && !!settings.semanticScholarId;
+  return ccAvailable() && settings.source === 'combined' && !!settings.scholarId && !!settings.semanticScholarId;
 }
 function ccKey(settings) { return `${settings.scholarId}|${settings.semanticScholarId}`; }
 function ccSleep(ms) { return new Promise(r => setTimeout(r, ms)); }
@@ -1188,12 +1228,13 @@ function ccSlimPapers(papers) {
   return out;
 }
 
-// When did a job last become allowed to run? Blocks and repeated failures both
-// push it into the future.
-function ccJobReadyAt(st, job) {
+// When is a job allowed to run? Blocks, repeated failures, and (unless forced)
+// the per-paper incremental cooldown all push it into the future.
+function ccJobReadyAt(st, job, force) {
   const f = st.failures[ccFailKey(job)];
   const parked = f && f.n >= CC_MAX_FAILURES ? f.at + CC_FAILURE_PARK_MS : 0;
-  return Math.max(st.blocked[job.src] || 0, parked);
+  const cooldown = force ? 0 : (job.readyAt || 0);
+  return Math.max(st.blocked[job.src] || 0, parked, cooldown);
 }
 
 function ccNoteFailure(st, job, err) {
@@ -1220,10 +1261,19 @@ function ccFinalStatus(st) {
   const now = Date.now();
   const sum = CrossCheck.summarize(st, now);
   if (sum.complete) return { state: 'idle', at: now };
-  const jobs = CrossCheck.pendingJobs(st);
-  if (jobs.length && jobs.every(j => ccJobReadyAt(st, j) > now)) {
-    const blockedOnly = jobs.every(j => st.blocked[j.src] > now);
-    return { state: blockedOnly ? 'blocked' : 'error', at: now };
+  const jobs = CrossCheck.pendingJobs(st, now);
+  if (jobs.length && jobs.every(j => ccJobReadyAt(st, j, false) > now)) {
+    const anyBlocked = jobs.some(j => st.blocked[j.src] > now);
+    if (anyBlocked && jobs.every(j => st.blocked[j.src] > now)) {
+      return { state: 'blocked', at: now };
+    }
+    const coolingOnly = jobs.every(j => {
+      const f = st.failures[ccFailKey(j)];
+      const parked = f && f.n >= CC_MAX_FAILURES && f.at + CC_FAILURE_PARK_MS > now;
+      return !(st.blocked[j.src] > now) && !parked && (j.readyAt || 0) > now;
+    });
+    if (coolingOnly) return { state: 'cooling', at: now };
+    return { state: anyBlocked ? 'blocked' : 'error', at: now };
   }
   if (jobs.length) return { state: 'running', at: now };
   if (sum.missingLinks) return { state: 'waiting', at: now };
@@ -1250,9 +1300,8 @@ async function ccFetchS2Citations(paperId) {
   return items;
 }
 
-async function ccFetchGsPage(citesId, start) {
-  const url = `https://scholar.google.com/scholar?oi=bibs&hl=en&cites=${citesId}`
-    + `&num=${CC_GS_PAGE_SIZE}&start=${start}`;
+async function ccFetchGsPage(citesId, start, opts) {
+  const url = CrossCheck.buildGsPageUrl(citesId, start, opts);
   let res;
   try {
     res = await requestOnce(url, SCHOLAR_FETCH_INIT, 30000);
@@ -1270,67 +1319,206 @@ async function ccFetchGsPage(citesId, start) {
   return parsed;
 }
 
-// --- planning ---
-async function ccGatherCounts(settings, st, result, force) {
-  const now = Date.now();
-  let gsPapers;
-  let s2Papers;
-  if (settings.source === 'scholar') {
-    gsPapers = result.papers;
-    st.gsSeen = ccSlimPapers(gsPapers);
-    st.gsSeenAt = now;
-    if (!force && st.s2Seen && now - st.s2SeenAt < CC_S2_SEEN_TTL_MS) {
-      s2Papers = st.s2Seen;
-    } else {
-      s2Papers = (await fetchSemanticScholar(settings.semanticScholarId)).papers;
-      st.s2Seen = ccSlimPapers(s2Papers);
-      st.s2SeenAt = now;
-    }
-  } else {
-    s2Papers = result.papers;
-    st.s2Seen = ccSlimPapers(s2Papers);
-    st.s2SeenAt = now;
-    if (!force && st.gsSeen && now - st.gsSeenAt < CC_GS_SEEN_TTL_MS) {
-      gsPapers = st.gsSeen;
-    } else {
-      try {
-        gsPapers = (await fetchScholar(settings.scholarId)).papers;
+// --- combined source fetch (called by updateCitations) ---
+function fetchCombined(settings, opts) {
+  return ccExclusive(async () => {
+    const now = Date.now();
+    const st = await ccLoad(settings);
+    const [gsOutcome, s2Outcome] = await Promise.allSettled([
+      fetchScholar(settings.scholarId),
+      fetchSemanticScholar(settings.semanticScholarId)
+    ]);
+
+    let gsPapers = null;
+    let s2Papers = null;
+    const warnings = [];
+    let gsErr = null;
+    let s2Err = null;
+
+    if (gsOutcome.status === 'fulfilled') {
+      const fetchedGs = gsOutcome.value.papers;
+      const prevGsCount = Object.keys(st.gsSeen || {}).length;
+      const newGsCount = Object.keys(fetchedGs || {}).length;
+      if (prevGsCount >= PAPER_COUNT_DROP_MIN && newGsCount > 0 && newGsCount < prevGsCount * PAPER_COUNT_DROP_RATIO) {
+        gsPapers = st.gsSeen;
+        warnings.push(`Google Scholar 本次只抓到 ${newGsCount}/${prevGsCount} 篇论文（已保留上次缓存）`);
+      } else {
+        gsPapers = fetchedGs;
         st.gsSeen = ccSlimPapers(gsPapers);
         st.gsSeenAt = now;
-      } catch (err) {
-        if (!st.gsSeen) throw err;      // nothing older to fall back on
+      }
+    } else {
+      gsErr = gsOutcome.reason;
+      const msg = String(gsErr && gsErr.message || gsErr);
+      if (/人机验证|HTTP 429|HTTP 503/i.test(msg)) ccApplyBlock(st, 'gs');
+      if (st.gsSeen && Object.keys(st.gsSeen).length > 0) {
         gsPapers = st.gsSeen;
+        warnings.push(`Google Scholar 暂时无法读取（已保留上次缓存）：${msg}`);
       }
     }
-  }
-  return { gsPapers, s2Papers };
-}
 
-function ccAfterRefresh(settings, result, opts) {
-  return ccExclusive(async () => {
-    if (!ccConfigured(settings)) return;
-    const force = !!(opts && opts.force);
-    const st = await ccLoad(settings);
-    try {
-      const { gsPapers, s2Papers } = await ccGatherCounts(settings, st, result, force);
-      const pairs = CrossCheck.pairPapers(gsPapers, s2Papers);
-      CrossCheck.reconcile(st, CrossCheck.buildTargets(pairs, st.targets), Date.now());
-      st.lastError = '';
-    } catch (err) {
-      st.lastError = `无法读取两个来源的论文列表：${err && err.message || err}`;
+    if (s2Outcome.status === 'fulfilled') {
+      const fetchedS2 = s2Outcome.value.papers;
+      const prevS2Count = Object.keys(st.s2Seen || {}).length;
+      const newS2Count = Object.keys(fetchedS2 || {}).length;
+      if (prevS2Count >= PAPER_COUNT_DROP_MIN && newS2Count > 0 && newS2Count < prevS2Count * PAPER_COUNT_DROP_RATIO) {
+        s2Papers = st.s2Seen;
+        warnings.push(`Semantic Scholar 本次只抓到 ${newS2Count}/${prevS2Count} 篇论文（已保留上次缓存）`);
+      } else {
+        s2Papers = fetchedS2;
+        st.s2Seen = ccSlimPapers(s2Papers);
+        st.s2SeenAt = now;
+      }
+    } else {
+      s2Err = s2Outcome.reason;
+      const msg = String(s2Err && s2Err.message || s2Err);
+      if (/HTTP 429/i.test(msg)) ccApplyBlock(st, 's2');
+      if (st.s2Seen && Object.keys(st.s2Seen).length > 0) {
+        s2Papers = st.s2Seen;
+        warnings.push(`Semantic Scholar 暂时无法读取（已保留上次缓存）：${msg}`);
+      }
     }
+
+    if (!gsPapers || !s2Papers) {
+      const errs = [];
+      if (!gsPapers && gsErr) errs.push(`Google Scholar：${gsErr.message || gsErr}`);
+      if (!s2Papers && s2Err) errs.push(`Semantic Scholar：${s2Err.message || s2Err}`);
+      st.lastError = errs.join('；');
+      st.status = ccFinalStatus(st);
+      await ccSave(st);
+      throw new Error(st.lastError || '无法同时读取两个引用来源');
+    }
+
+    const pairs = CrossCheck.pairPapers(gsPapers, s2Papers);
+    CrossCheck.reconcile(st, CrossCheck.buildTargets(pairs, st.targets), now);
+    st.lastError = warnings.join('；');
     st.status = ccFinalStatus(st);
     await ccSave(st);
     await ccScheduleNext(st);
+
+    const snap = CrossCheck.buildCombinedSnapshot(st, now);
+    return {
+      total: snap.total,
+      papers: snap.papers,
+      metrics: {
+        hIndex: computeHIndex(snap.papers),
+        i10Index: computeI10Index(snap.papers),
+        hIndexSource: 'computed',
+        i10IndexSource: 'computed'
+      },
+      partialWarning: warnings.join('；'),
+      calibrated: snap.summary.calibrated,
+      needTick: CrossCheck.pendingJobs(st, now).length > 0
+    };
   });
 }
 
-async function ccScheduleNext(st) {
-  const jobs = CrossCheck.pendingJobs(st);
-  if (!jobs.length) { await chrome.alarms.clear(CC_ALARM); return; }
+// Project updated combined counts into top-level CiteBeat storage after a
+// background batch finishes calibrating or incrementally verifying papers.
+async function syncCombinedProjection(settings, st) {
+  if (!ccConfigured(settings) || ccKey(settings) !== st.key) return;
   const now = Date.now();
+  const snap = CrossCheck.buildCombinedSnapshot(st, now);
+  const paperCount = Object.keys(snap.papers).length;
+  if (paperCount === 0) return;
+
+  const trackingKey = getTrackingKey(settings);
+  const prev = await chrome.storage.local.get([
+    'currentPapers',
+    'currentPapersKey',
+    'baselinePapers',
+    'baselineKey',
+    'baselineAt',
+    'citationHistory',
+    'citations'
+  ]);
+  if (prev.currentPapersKey && prev.currentPapersKey !== trackingKey) return;
+
+  const patch = {
+    citations: snap.total,
+    currentPapers: snap.papers,
+    currentPapersKey: trackingKey,
+    metrics: {
+      citations: snap.totalNum,
+      hIndex: computeHIndex(snap.papers),
+      i10Index: computeI10Index(snap.papers),
+      hIndexSource: 'computed',
+      i10IndexSource: 'computed',
+      paperCount,
+      trackingKey,
+      updatedAt: now
+    }
+  };
+
+  // Initial calibration guard: when a paper moves from its initial max(GS, S2)
+  // lower bound to its first deduplicated union, lift its unverified baseline
+  // by the discovered historical overlap so old S2-only citations are not
+  // misreported as brand-new citations in the current period.
+  if (prev.baselineKey === trackingKey && prev.baselinePapers) {
+    const nextBaseline = { ...prev.baselinePapers };
+    let baselineChanged = false;
+    for (const [pk, cur] of Object.entries(snap.papers)) {
+      const base = nextBaseline[pk];
+      if (base && !base.verified && cur.calibrated) {
+        const maxUpstream = Math.max(cur.gsCitations || 0, cur.s2Citations || 0);
+        const lift = Math.max(0, (cur.citations || 0) - maxUpstream);
+        nextBaseline[pk] = {
+          ...base,
+          citations: (base.citations || 0) + lift,
+          verified: true,
+          calibrated: true
+        };
+        baselineChanged = true;
+      }
+    }
+    if (baselineChanged) patch.baselinePapers = nextBaseline;
+  }
+
+  // Keep trend history clean: refine the initial uncalibrated cold-start point
+  // in place until calibration completes; once calibrated, append normally.
+  const history = Array.isArray(prev.citationHistory) ? prev.citationHistory : [];
+  const last = history[history.length - 1];
+  if (last && last.trackingKey === trackingKey && last.calibrated === false) {
+    const updated = history.slice();
+    const prevForKey = updated.slice(0, -1).reverse().find(h => h && h.trackingKey === trackingKey);
+    const prevTotal = prevForKey && Number.isFinite(prevForKey.total) ? prevForKey.total : null;
+    updated[updated.length - 1] = {
+      ...last,
+      ts: now,
+      total: snap.totalNum,
+      paperCount,
+      calibrated: !!snap.summary.calibrated,
+      deltaFromPrevious: prevTotal == null ? null : snap.totalNum - prevTotal
+    };
+    patch.citationHistory = updated;
+  } else {
+    const changesSincePrevious = prev.currentPapers && prev.currentPapersKey === trackingKey
+      ? computePaperChanges(snap.papers, prev.currentPapers)
+      : null;
+    const nextHistory = maybeAppendHistory(history, {
+      ts: now,
+      total: snap.totalNum,
+      source: settings.source,
+      authorId: getActiveAuthorId(settings),
+      trackingKey,
+      paperCount,
+      calibrated: !!snap.summary.calibrated,
+      changesSincePrevious
+    });
+    if (nextHistory.changed) patch.citationHistory = nextHistory.items;
+  }
+
+  await chrome.storage.local.set(patch);
+  chrome.action.setBadgeBackgroundColor({ color: '#1e4fc2' });
+  chrome.action.setBadgeText({ text: trimBadge(snap.total) });
+}
+
+async function ccScheduleNext(st) {
+  const now = Date.now();
+  const jobs = CrossCheck.pendingJobs(st, now);
+  if (!jobs.length) { await chrome.alarms.clear(CC_ALARM); return; }
   let when = Infinity;
-  for (const j of jobs) when = Math.min(when, Math.max(ccJobReadyAt(st, j), now + CC_TICK_GAP_MS));
+  for (const j of jobs) when = Math.min(when, Math.max(ccJobReadyAt(st, j, false), now + CC_TICK_GAP_MS));
   chrome.alarms.create(CC_ALARM, { when });
 }
 
@@ -1343,10 +1531,12 @@ async function ccRunS2Job(st, job) {
     st.blockStreak.s2 = 0;
     await ccSave(st);
     await ccSleep(CC_S2_DELAY_MS);
+    return true;
   } catch (err) {
     // A block sets st.blocked.s2, which keeps every later S2 job from running.
     if (err instanceof CcBlocked) ccApplyBlock(st, 's2');
     else ccNoteFailure(st, job, err);
+    return false;
   }
 }
 
@@ -1363,14 +1553,94 @@ function ccNextStart(page, cur) {
   return next;
 }
 
-// Fetch as many pages of one Scholar list as the budget allows, remembering
-// where it stopped. Returns the unused budget; every failure path returns 0 and
-// has already set a block, cooldown or failure count that gates later jobs.
-async function ccRunGsJob(st, job, budget) {
+// Incremental date-sorted (scisbd=1) Scholar fetch: pulls only recent additions
+// and stops as soon as the delta is found or consecutive known works appear.
+async function ccRunGsIncrementalJob(st, job, budget) {
   const citesId = st.targets[job.pk].gs.citesId;
   let cur = st.cursor;
-  if (!(cur && cur.pk === job.pk && cur.count === job.count && cur.citesId === citesId)) {
-    cur = { pk: job.pk, count: job.count, citesId, start: 0, total: null, items: [] };
+  if (!(cur && cur.pk === job.pk && cur.mode === 'incremental' && cur.count === job.count && cur.citesId === citesId)) {
+    cur = {
+      pk: job.pk,
+      mode: 'incremental',
+      count: job.count,
+      delta: job.delta,
+      citesId,
+      start: 0,
+      added: [],
+      consecutiveKnown: 0,
+      pagesFetched: 0
+    };
+  }
+  const seenNew = new Set((cur.added || []).map(i => CrossCheck.citeKey(i.title)));
+  while (budget > 0) {
+    if (budget < CC_GS_PAGES_PER_TICK) await ccSleep(ccJitter(CC_GS_PAGE_DELAY_MS));
+    budget--;
+
+    let page;
+    try {
+      page = await ccFetchGsPage(citesId, cur.start, { sortByDate: true });
+    } catch (err) {
+      st.cursor = cur;
+      if (err instanceof CcBlocked) ccApplyBlock(st, 'gs'); else ccNoteFailure(st, job, err);
+      return { budget: 0, progressed: false };
+    }
+    if (page.kind === 'unknown') {
+      st.cursor = cur;
+      ccNoteFailure(st, job, new Error('Google Scholar 返回了无法识别的页面（页面结构可能已变化）'));
+      ccCooldown(st, 'gs', CC_GS_ODD_PAGE_COOLDOWN_MS);
+      return { budget: 0, progressed: false };
+    }
+
+    if (page.kind === 'empty') {
+      // No hits within scisbd=1's recent window; settle with whatever was found.
+      CrossCheck.mergeIncremental(st, job.pk, 'gs', cur.added, job.count, Date.now());
+      st.cursor = null;
+      delete st.failures[ccFailKey(job)];
+      st.blockStreak.gs = 0;
+      await ccSave(st);
+      return { budget, progressed: true };
+    }
+
+    const step = CrossCheck.stepGsIncremental(st.papers[job.pk], page.items, job.delta, {
+      seenNew,
+      added: cur.added,
+      consecutiveKnown: cur.consecutiveKnown,
+      pagesFetched: cur.pagesFetched
+    });
+    cur.added = step.added;
+    cur.consecutiveKnown = step.consecutiveKnown;
+    cur.pagesFetched = step.pagesFetched;
+
+    const next = step.stop ? null : ccNextStart(page, { start: cur.start, total: page.total });
+    if (next != null) {
+      cur.start = next;
+      st.cursor = cur;
+      await ccSave(st);
+      continue;
+    }
+
+    CrossCheck.mergeIncremental(st, job.pk, 'gs', cur.added, job.count, Date.now());
+    st.cursor = null;
+    delete st.failures[ccFailKey(job)];
+    st.blockStreak.gs = 0;
+    await ccSave(st);
+    return { budget, progressed: true };
+  }
+  st.cursor = cur;
+  await ccSave(st);
+  return { budget: 0, progressed: false };
+}
+
+// Fetch as many pages of one Scholar list as the budget allows, remembering
+// where it stopped. Returns { budget, progressed }; every failure path returns
+// budget: 0 after setting a block, cooldown or failure count.
+async function ccRunGsJob(st, job, budget) {
+  if (job.mode === 'incremental') return ccRunGsIncrementalJob(st, job, budget);
+
+  const citesId = st.targets[job.pk].gs.citesId;
+  let cur = st.cursor;
+  if (!(cur && cur.pk === job.pk && cur.mode === 'full' && cur.count === job.count && cur.citesId === citesId)) {
+    cur = { pk: job.pk, mode: 'full', count: job.count, citesId, start: 0, total: null, items: [] };
   }
   while (budget > 0) {
     // The alarm already spaces batches apart; only pause between pages of one batch.
@@ -1383,13 +1653,13 @@ async function ccRunGsJob(st, job, budget) {
     } catch (err) {
       st.cursor = cur;
       if (err instanceof CcBlocked) ccApplyBlock(st, 'gs'); else ccNoteFailure(st, job, err);
-      return 0;
+      return { budget: 0, progressed: false };
     }
     if (page.kind === 'unknown') {
       st.cursor = cur;
       ccNoteFailure(st, job, new Error('Google Scholar 返回了无法识别的页面（页面结构可能已变化）'));
       ccCooldown(st, 'gs', CC_GS_ODD_PAGE_COOLDOWN_MS);
-      return 0;
+      return { budget: 0, progressed: false };
     }
 
     let fresh = [];
@@ -1412,18 +1682,18 @@ async function ccRunGsJob(st, job, budget) {
       st.cursor = null;
       ccNoteFailure(st, job, new Error('Google Scholar 返回了空的引用列表'));
       ccCooldown(st, 'gs', CC_GS_ODD_PAGE_COOLDOWN_MS);
-      return 0;
+      return { budget: 0, progressed: false };
     }
-    CrossCheck.applyList(st, job.pk, 'gs', cur.items, job.count, Date.now());
+    CrossCheck.applyList(st, job.pk, 'gs', cur.items, job.count, Date.now(), { full: true });
     st.cursor = null;
     delete st.failures[ccFailKey(job)];
     st.blockStreak.gs = 0;
     await ccSave(st);
-    return budget;
+    return { budget, progressed: true };
   }
   st.cursor = cur;
   await ccSave(st);
-  return 0;
+  return { budget: 0, progressed: false };
 }
 
 function ccTick(opts) {
@@ -1438,22 +1708,37 @@ function ccTick(opts) {
     if (force) { st.blocked = { gs: 0, s2: 0 }; st.failures = {}; }
     st.lastTickAt = t0;
 
+    let progressed = false;
+
+    // Phase 1: run cheap Semantic Scholar API jobs first so Strategy 3
+    // (s2Only === 0) can immediately skip unnecessary Scholar fetches.
     let s2Budget = CC_S2_JOBS_PER_TICK;
-    let gsBudget = CC_GS_PAGES_PER_TICK;
-    for (const job of CrossCheck.pendingJobs(st)) {
-      // Re-checked per job: a block earlier in this very batch moves the date.
-      if (ccJobReadyAt(st, job) > Date.now()) continue;
-      if (job.src === 's2') {
-        if (s2Budget <= 0) continue;
-        s2Budget--;
-        await ccRunS2Job(st, job);
-      } else {
-        if (gsBudget <= 0) continue;
-        gsBudget = await ccRunGsJob(st, job, gsBudget);
-      }
+    for (const job of CrossCheck.pendingJobs(st, Date.now())) {
+      if (job.src !== 's2' || s2Budget <= 0) continue;
+      if (ccJobReadyAt(st, job, force) > Date.now()) continue;
+      s2Budget--;
+      if (await ccRunS2Job(st, job)) progressed = true;
     }
+
+    // Phase 2: re-evaluate pending jobs now that S2 lists are fresh, then spend
+    // the small Scholar page budget.
+    let gsBudget = CC_GS_PAGES_PER_TICK;
+    const gsAttempted = new Set();
+    while (gsBudget > 0) {
+      const now = Date.now();
+      const nextGs = CrossCheck.pendingJobs(st, now).find(j =>
+        j.src === 'gs' && !gsAttempted.has(j.pk) && ccJobReadyAt(st, j, force) <= now
+      );
+      if (!nextGs) break;
+      gsAttempted.add(nextGs.pk);
+      const res = await ccRunGsJob(st, nextGs, gsBudget);
+      gsBudget = res.budget;
+      if (res.progressed) progressed = true;
+    }
+
     st.status = ccFinalStatus(st);
     await ccSave(st);
+    if (progressed) await syncCombinedProjection(settings, st);
     await ccScheduleNext(st);
   });
 }
@@ -1530,11 +1815,6 @@ function fetchSourceChanged(change) {
   const after = (change && change.newValue) || {};
   return FETCH_SETTING_KEYS.some(k => before[k] !== after[k]);
 }
-function crossCheckToggled(change) {
-  const before = (change && change.oldValue) || {};
-  const after = (change && change.newValue) || {};
-  return !!before.crossCheckEnabled !== !!after.crossCheckEnabled;
-}
 
 // React to settings changes: re-arm the alarms, and re-sync only when the
 // data source itself changed.
@@ -1543,13 +1823,13 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
   if (changes.settings) {
     await ensureAlarm();
     await ensureEndpointAlarm();
+    const after = changes.settings.newValue || {};
+    if (after.source !== 'combined') {
+      await chrome.alarms.clear(CC_ALARM);
+    }
     if (changes.restoreInProgress) return;
     if (fetchSourceChanged(changes.settings)) {
       updateCitations();
-    } else if (crossCheckToggled(changes.settings)) {
-      const on = !!(changes.settings.newValue && changes.settings.newValue.crossCheckEnabled);
-      if (on) updateCitations({ crossCheckForce: true });
-      else chrome.alarms.clear(CC_ALARM);
     }
   }
 });
@@ -1589,6 +1869,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         const res = await maybeReportSnapshot({ reason: msg.reason || 'manual', force: true });
         sendResponse({ ok: true, ...res });
       } else if (msg?.type === 'crossCheckRun') {
+        const settings = await getSettings();
+        if (!ccConfigured(settings)) {
+          sendResponse({ ok: false, error: '请先选择“CiteBeat 综合”来源，并填写两个作者 ID' });
+          return;
+        }
         // Refresh first so the plan is built from current counts. If the
         // refresh itself fails (say Scholar is blocking), still work from the
         // last known plan rather than doing nothing.
@@ -1598,7 +1883,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       } else if (msg?.type === 'crossCheckReset') {
         const settings = await getSettings();
         if (!ccConfigured(settings)) {
-          sendResponse({ ok: false, error: '请先启用交叉验证，并填写两个来源的作者 ID' });
+          sendResponse({ ok: false, error: '请先选择“CiteBeat 综合”来源，并填写两个作者 ID' });
           return;
         }
         await ccExclusive(async () => {

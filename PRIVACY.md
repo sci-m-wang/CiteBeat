@@ -16,7 +16,7 @@ _Last updated: 2026-11-30_
 - 用户在选项页填写的 Google Scholar user id 与 / 或 Semantic Scholar author id
 - 用户选择的数据源和刷新间隔
 - 抓取得到的公开引用数据快照（每篇论文的标题、引用数、链接）
-- （仅在启用“引用交叉验证”后）引用了你论文的作品的**标题与年份**。这些都是两个来源上的公开信息，只用于在本地计算两个来源的并集，不会发送给扩展作者或任何第三方（除非你另外启用了主页上报，且上报内容里不含这份明细）
+- （仅在选择了“CiteBeat 综合”数据来源后）双源共有论文的施引文献**标题与年份**。这些都是两个来源上的公开信息，只用于在本地做去重并集与增量比对，不会发送给扩展作者或任何第三方（即使另外启用了主页上报，上报内容里也只包含汇总计数与可选的汇总构成，不含逐条施引文献明细）
 - 总引用数、h-index、i10-index 等公开指标
 - 上次刷新时间、上次错误信息、基线快照、本地历史记录
 
@@ -47,8 +47,8 @@ _Last updated: 2026-11-30_
 
 本扩展默认仅会向以下两个域名发起网络请求，且仅为获取用户本人选择跟踪的公开学术页面：
 
-- `https://scholar.google.com/` — 读取用户公开的 Google Scholar 个人主页 HTML；若用户启用了“引用交叉验证”，还会读取这些论文的“被引用”列表页（`/scholar?cites=…`），同样只限于用户自己的论文。请求会携带浏览器里本来就有的 `scholar.google.com` cookie，与用户自己打开该页面时完全相同；否则 Scholar 会把扩展当作匿名机器人而要求人机验证。扩展代码读取不到这些 cookie，也不会存储、记录或转发它们
-- `https://api.semanticscholar.org/` — 调用官方 Semantic Scholar Graph API，启用交叉验证后还会读取这些论文的施引文献列表（请求不携带 cookie）
+- `https://scholar.google.com/` — 读取用户公开的 Google Scholar 个人主页 HTML；若用户选择了“CiteBeat 综合”数据来源，还会读取双源共有论文的“被引用”列表页（`/scholar?cites=…` 及按日期排序的增量页 `scisbd=1`），同样只限于用户自己的论文。请求会携带浏览器里本来就有的 `scholar.google.com` cookie，与用户自己打开该页面时完全相同；否则 Scholar 会把扩展当作匿名机器人而要求人机验证。扩展代码读取不到这些 cookie，也不会存储、记录或转发它们
+- `https://api.semanticscholar.org/` — 调用官方 Semantic Scholar Graph API，选择“CiteBeat 综合”后还会读取双源共有论文的施引文献列表（请求不携带 cookie）
 
 此外，**仅当用户主动启用上报功能并授权后**，扩展才会向用户自己配置的目标发起请求 —— 自定义节点模式是用户填写的那一个域名，GitHub Pages 模式是 `https://api.github.com`。这类上报请求**不携带任何 cookie**。扩展声明的 `optional_host_permissions` 为通配形式，是因为无法预知用户会使用哪个自建域名；实际授权范围始终由用户在浏览器授权弹窗中逐个确认。
 

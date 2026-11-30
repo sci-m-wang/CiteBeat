@@ -65,34 +65,25 @@ function demoCrossCheck(partial) {
   st.summary = CrossCheck.summarize(st, Date.now());
   return st;
 }
-// ---- Seeded state ----
 const now = Date.now();
 const day = 86400000;
-const KEY = 'scholar:dcqk_mMAAAAJ';
-
-const paper = (id, title, citations, url) => ({ id, title, citations, url });
-const CURRENT = {
-  p1: paper('p1', 'Towards Emotionally Intelligent Dialogue Systems for Mental Health Support', 214, '#'),
-  p2: paper('p2', 'A Survey on Large Language Models for Psychological Counseling', 132, '#'),
-  p3: paper('p3', 'Modeling Defense Mechanisms in Counseling Conversations', 96, '#'),
-  p4: paper('p4', 'Retrieval-Augmented Generation for Low-Resource Domains', 74, '#'),
-  p5: paper('p5', 'Cross-Lingual Transfer for Affective Computing', 55, '#')
-};
+const KEY = 'combined:dcqk_mMAAAAJ|2249764692';
+const CC_STATE = demoCrossCheck(process.env.CC_DEMO === 'partial');
+const SNAP = CrossCheck.buildCombinedSnapshot(CC_STATE, now);
+const CURRENT = SNAP.papers;
 // Baseline is slightly behind so the growth list has content to show.
-// Sizes are chosen so the numbers reconcile to a clear positive headline:
-// positives +8, one merged-away duplicate -3, net +5.
-const BASELINE = {
-  p1: paper('p1', CURRENT.p1.title, 209, '#'),
-  p2: paper('p2', CURRENT.p2.title, 129, '#'),
-  p3: paper('p3', CURRENT.p3.title, 96, '#'),
-  p4: paper('p4', CURRENT.p4.title, 74, '#'),
-  p5: paper('p5', CURRENT.p5.title, 55, '#'),
-  p6: paper('p6', 'Duplicate Entry Merged By Scholar', 3, '#')
-};
+const BASELINE = {};
+for (const [id, p] of Object.entries(CURRENT)) {
+  BASELINE[id] = { ...p };
+}
+const pIds = Object.keys(BASELINE);
+if (pIds[0]) BASELINE[pIds[0]].citations = Math.max(0, BASELINE[pIds[0]].citations - 5);
+if (pIds[1]) BASELINE[pIds[1]].citations = Math.max(0, BASELINE[pIds[1]].citations - 3);
+const TOTAL = SNAP.totalNum;
 
 const STATE = {
   settings: {
-    source: 'scholar', scholarId: 'dcqk_mMAAAAJ', semanticScholarId: '2249764692', crossCheckEnabled: true,
+    source: 'combined', scholarId: 'dcqk_mMAAAAJ', semanticScholarId: '2249764692',
     periodMinutes: 30, baselineMode: 'weekly', baselineIntervalDays: 10,
     endpointEnabled: true, endpointMode: 'github', endpointUrl: '',
     endpointIntervalDays: 1, endpointAuthType: 'none',
@@ -100,8 +91,8 @@ const STATE = {
     githubBranch: 'main', githubPath: 'data/citations.json',
     githubCommitMessage: 'chore(citebeat): update citation snapshot'
   },
-  citations: '571',
-  metrics: { citations: 571, hIndex: 12, i10Index: 15, paperCount: 5, trackingKey: KEY, updatedAt: now },
+  citations: String(TOTAL),
+  metrics: { citations: TOTAL, hIndex: 5, i10Index: 5, paperCount: pIds.length, trackingKey: KEY, updatedAt: now },
   currentPapers: CURRENT,
   currentPapersKey: KEY,
   baselinePapers: BASELINE,
@@ -109,17 +100,17 @@ const STATE = {
   baselineKey: KEY,
   lastUpdatedAt: now - 6 * 60000,
   lastError: '',
-  crossCheck: demoCrossCheck(process.env.CC_DEMO === 'partial'),
+  crossCheck: CC_STATE,
   citationHistory: [
-    { ts: now - 28 * day, total: 498, trackingKey: KEY },
-    { ts: now - 24 * day, total: 512, trackingKey: KEY },
-    { ts: now - 20 * day, total: 519, trackingKey: KEY },
-    { ts: now - 16 * day, total: 530, trackingKey: KEY },
-    { ts: now - 12 * day, total: 541, trackingKey: KEY },
-    { ts: now - 8 * day,  total: 548, trackingKey: KEY },
-    { ts: now - 5 * day,  total: 563, trackingKey: KEY },
-    { ts: now - 2 * day,  total: 568, trackingKey: KEY },
-    { ts: now,            total: 571, trackingKey: KEY }
+    { ts: now - 28 * day, total: TOTAL - 73, trackingKey: KEY, calibrated: true },
+    { ts: now - 24 * day, total: TOTAL - 59, trackingKey: KEY, calibrated: true },
+    { ts: now - 20 * day, total: TOTAL - 52, trackingKey: KEY, calibrated: true },
+    { ts: now - 16 * day, total: TOTAL - 41, trackingKey: KEY, calibrated: true },
+    { ts: now - 12 * day, total: TOTAL - 30, trackingKey: KEY, calibrated: true },
+    { ts: now - 8 * day,  total: TOTAL - 23, trackingKey: KEY, calibrated: true },
+    { ts: now - 5 * day,  total: TOTAL - 8,  trackingKey: KEY, calibrated: true },
+    { ts: now - 2 * day,  total: TOTAL - 3,  trackingKey: KEY, calibrated: true },
+    { ts: now,            total: TOTAL,      trackingKey: KEY, calibrated: true }
   ],
   // Reporting looks configured and healthy, but no token is present.
   endpointLastSentAt: now - 20 * 3600000,

@@ -74,14 +74,19 @@ body {
   height: 100%;
 }
 
-.cross {
-  padding: 10px 12px 9px;
-  background: #fff;
-  border-bottom: 1px solid #eee;
+.combined-bar {
+  padding: 8px 14px 9px;
+  background: #f6f8fe;
+  border-bottom: 1px solid #e6ecf8;
 }
-.cc-line { font-size: 13px; }
-.cc-line b { font-size: 16px; color: #1e4fc2; }
-.cc-sub { color: #888; font-size: 11px; margin-top: 2px; }
+.cb-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.cb-sub { color: #475569; font-size: 11px; line-height: 1.45; }
+.cb-meta {
+  color: #1e4fc2; font-size: 11px; font-weight: 600; white-space: nowrap;
+  background: #e6eeff; padding: 1px 7px; border-radius: 10px;
+}
 .cc-note {
   margin-top: 6px; padding: 6px 8px; border-radius: 6px;
   font-size: 11px; line-height: 1.5;
@@ -90,8 +95,8 @@ body {
 .cc-note.ok { background: #eefaf1; color: #0a5a24; border-color: #cdebd6; }
 .cc-note.warn { background: #fff7e6; color: #8a5a00; border-color: #ffe1a8; }
 .cc-note.error { background: #fdecec; color: #8a1c1c; border-color: #f5c2c2; }
-.cc-details { margin-top: 6px; }
-.cc-details summary { cursor: pointer; color: #1e4fc2; font-size: 12px; }
+.cc-details { margin-top: 5px; }
+.cc-details summary { cursor: pointer; color: #1e4fc2; font-size: 11px; }
 .cc-details .list { margin-top: 6px; max-height: 200px; }
 .item .pending { color: #999; font-size: 11px; }
 
