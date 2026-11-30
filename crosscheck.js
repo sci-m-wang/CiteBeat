@@ -100,10 +100,25 @@ var CrossCheck = (function () {
   }
 
   function buildGsDetailUrl(gsId, url) {
-    if (url && /^https:\/\/scholar\.google\.com\/citations\?/i.test(url)) {
-      return /[?&]hl=/.test(url) ? url : `${url}&hl=en`;
+    // Strip ephemeral &sgst= / &ntpr= tokens (Scholar appends them on logged-in
+    // profile links and returns HTTP 404 once they expire) and build a clean
+    // canonical view_citation URL.
+    const cid = String(gsId || '').trim();
+    if (cid && cid.includes(':')) {
+      const user = cid.split(':')[0];
+      return `https://scholar.google.com/citations?view_op=view_citation&hl=en&user=${encodeURIComponent(user)}&citation_for_view=${encodeURIComponent(cid)}`;
     }
-    return `https://scholar.google.com/citations?view_op=view_citation&hl=en&citation_for_view=${encodeURIComponent(gsId)}`;
+    if (url && /^https:\/\/scholar\.google\.com\/citations\?/i.test(url)) {
+      try {
+        const u = new URL(url);
+        u.searchParams.delete('sgst');
+        u.searchParams.delete('ntpr');
+        u.searchParams.delete('pagesize');
+        if (!u.searchParams.has('hl')) u.searchParams.set('hl', 'en');
+        return u.toString();
+      } catch (_) {}
+    }
+    return `https://scholar.google.com/citations?view_op=view_citation&hl=en&citation_for_view=${encodeURIComponent(cid)}`;
   }
 
   // Parse a Google Scholar citation detail page (view_op=view_citation) to

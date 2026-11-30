@@ -410,7 +410,20 @@ function parseScholarRows(html, papers) {
     const citeText = citeMatch ? stripTags(decodeHtml(citeMatch[1])).trim() : '';
     const citations = /^\d+$/.test(citeText) ? parseInt(citeText, 10) : 0;
     const idMatch = href.match(/citation_for_view=([^&]+)/);
-    const id = idMatch ? idMatch[1] : href;
+    const id = idMatch ? decodeURIComponent(idMatch[1]) : href;
+    // Strip ephemeral &sgst= / &ntpr= session tokens that return HTTP 404 later.
+    let cleanUrl = href.startsWith('http') ? href : `https://scholar.google.com${href}`;
+    if (id && id.includes(':')) {
+      const uPart = id.split(':')[0];
+      cleanUrl = `https://scholar.google.com/citations?view_op=view_citation&hl=en&user=${encodeURIComponent(uPart)}&citation_for_view=${encodeURIComponent(id)}`;
+    } else {
+      try {
+        const parsed = new URL(cleanUrl);
+        parsed.searchParams.delete('sgst');
+        parsed.searchParams.delete('ntpr');
+        cleanUrl = parsed.toString();
+      } catch (_) {}
+    }
     // The count is a link to the "cited by" list. Attribute order is not
     // guaranteed, and zero-citation rows carry an empty href="".
     const citeTag = row.match(/<a\b[^>]*\bclass="gsc_a_ac[^"]*"[^>]*>/i);
@@ -421,7 +434,7 @@ function parseScholarRows(html, papers) {
       title,
       citations,
       citesId: citesMatch ? citesMatch[1] : '',
-      url: href.startsWith('http') ? href : `https://scholar.google.com${href}`
+      url: cleanUrl
     };
   }
 }

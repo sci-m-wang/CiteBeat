@@ -88,6 +88,13 @@ const gsPage = (blocks, { total = '626', nextStarts = [] } = {}) =>
   check('full page 2 adds start=10 without num=', full10 === 'https://scholar.google.com/scholar?oi=bibs&hl=en&cites=11,12&start=10', full10);
   check('date-sorted page 1 uses scisbd=1 without num=', /scisbd=1/.test(inc0) && !/num=/.test(inc0) && !/start=/.test(inc0), inc0);
   check('date-sorted page 2 adds start=10', /scisbd=1/.test(inc10) && /&start=10$/.test(inc10), inc10);
+  const detClean = CC.buildGsDetailUrl(
+    'dcqk_mMAAAAJ:zYLM7Y9cAGgC',
+    'https://scholar.google.com/citations?view_op=view_citation&hl=en&user=dcqk_mMAAAAJ&pagesize=100&citation_for_view=dcqk_mMAAAAJ:zYLM7Y9cAGgC&ntpr=&sgst=1796037863_ABC'
+  );
+  check('buildGsDetailUrl strips ephemeral sgst/ntpr tokens',
+    !/sgst=|ntpr=/.test(detClean) && /user=dcqk_mMAAAAJ/.test(detClean) && /citation_for_view=dcqk_mMAAAAJ%3AzYLM7Y9cAGgC/.test(detClean),
+    detClean);
 
   const badge = '<span class="gs_ctc"><span class="gs_ct1">[PDF]</span><span class="gs_ct2">[PDF]</span></span> ';
   check('badge spans removed', CC.cleanGsTitle(badge + '<a href="u">Time Series Models</a>') === 'Time Series Models');

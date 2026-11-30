@@ -539,7 +539,7 @@ async function renderCrossCheckStatus() {
   const tail = st.summary && st.summary.papers ? ` · 综合引用 ${st.summary.union}` : '';
   el.textContent = d.text + tail;
   if (st.status && st.status.state === 'blocked' && st.blocked && st.blocked.gs > Date.now()) {
-    const verifyUrl = (st.lastBlockedUrl && /^https:\/\/scholar\.google\.com\//i.test(st.lastBlockedUrl))
+    const verifyUrl = (st.lastBlockedUrl && /^https:\/\/scholar\.google\.com\/scholar\?/i.test(st.lastBlockedUrl))
       ? st.lastBlockedUrl
       : 'https://scholar.google.com/scholar?hl=en&q=scholar';
     const a = document.createElement('a');

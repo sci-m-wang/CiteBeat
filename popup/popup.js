@@ -254,7 +254,7 @@ function renderCombinedBar(settings, stored) {
     note.textContent = status.text;
     note.className = 'cc-note ' + status.level;
     if (cc && cc.status && cc.status.state === 'blocked' && cc.blocked && cc.blocked.gs > Date.now()) {
-      const verifyUrl = (cc.lastBlockedUrl && /^https:\/\/scholar\.google\.com\//i.test(cc.lastBlockedUrl))
+      const verifyUrl = (cc.lastBlockedUrl && /^https:\/\/scholar\.google\.com\/scholar\?/i.test(cc.lastBlockedUrl))
         ? cc.lastBlockedUrl
         : 'https://scholar.google.com/scholar?hl=en&q=scholar';
       const a = document.createElement('a');
