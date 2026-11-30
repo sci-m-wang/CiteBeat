@@ -71,6 +71,7 @@ function makeWorld(over = {}) {
       if (w.gsMode === 'captcha') return { body: CAPTCHA };
       if (w.gsMode === 'sorry429') return { status: 429, body: SORRY };
       if (w.gsMode === 'throw') throw new TypeError('Failed to fetch');
+      if (w.gsMode === 'timeout') { const e = new Error('aborted'); e.name = 'AbortError'; throw e; }
       if (w.gsMode === 'unknown') return { body: UNKNOWN };
       const row = w.gsPapers.find(p => 'U:' + p.id === id);
       const titles = w.gsDetails[id] || (row ? [row.title] : ['Unknown Title']);
@@ -95,6 +96,7 @@ function makeWorld(over = {}) {
         case 'captcha': return { body: CAPTCHA };
         case 'sorry429': return { status: 429, body: SORRY };
         case 'throw': throw new TypeError('Failed to fetch');
+        case 'timeout': { const e = new Error('aborted'); e.name = 'AbortError'; throw e; }
         case 'unknown': return { body: UNKNOWN };
         case 'empty': return { body: EMPTY_PAGE };
         case 'repeat': return { body: gsPage(['Work B', 'Work C'], start + 2, 99) };
@@ -451,7 +453,13 @@ let world, env;
 
   const e429 = await makeEnv(base(), makeWorld({ gsMode: 'sorry429' }).handler);
   await e429.mod.updateCitations(); await settle(e429);
-  check('HTTP 429 counts as GS block', cc(e429).blocked.gs > Date.now());
+  check('HTTP 429 counts as GS block and records reason in lastError', cc(e429).blocked.gs > Date.now() && /429/.test(cc(e429).lastError || ''), cc(e429).lastError);
+
+  const eTo = await makeEnv(base(), makeWorld({ gsMode: 'timeout' }).handler);
+  await eTo.mod.updateCitations(); await settle(eTo);
+  check('timeout cools GS ~30m without escalating blockStreak to 6h/24h',
+    cc(eTo).blockStreak.gs === 0 && cc(eTo).blocked.gs - Date.now() > 25 * 60000 && cc(eTo).blocked.gs - Date.now() < 35 * 60000 && /请求超时/.test(cc(eTo).lastError || ''),
+    JSON.stringify({ streak: cc(eTo).blockStreak.gs, waitMin: (cc(eTo).blocked.gs - Date.now()) / 60000, err: cc(eTo).lastError }));
 
   const wS2 = makeWorld({ s2Mode: '429' });
   const eS2 = await makeEnv(base(), wS2.handler);

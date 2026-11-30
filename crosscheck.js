@@ -1040,7 +1040,8 @@ var CrossCheck = (function () {
         const parts = [];
         if (gsWait) parts.push(`Google Scholar 暂时受限或要求验证，已暂停全部 Scholar 请求，约 ${clock(state.blocked.gs)} 后自动重试。可先在浏览器打开 scholar.google.com 检查`);
         if (s2Wait) parts.push(`Semantic Scholar 暂时限流，约 ${clock(state.blocked.s2)} 后重试`);
-        return { level: 'warn', text: (parts.join('；') || '暂停中，稍后自动重试') + `（${progress}，期间已保留保底引用数）` };
+        const reason = state.lastError ? ` · ${state.lastError}` : '';
+        return { level: 'warn', text: (parts.join('；') || '暂停中，稍后自动重试') + `（${progress}，期间已保留保底引用数${reason}）` };
       }
       case 'error':
         return { level: 'error', text: (state.lastError || '部分论文反复失败，已暂停重试') + `（${progress}）` };

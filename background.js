@@ -190,7 +190,12 @@ function assertScholarProfile(html) {
 // cookies, exactly as when the user visits the page. The extension cannot read
 // them. Only Scholar requests do this: the Semantic Scholar API and the
 // reporting endpoint keep credentials 'omit'.
-const SCHOLAR_FETCH_INIT = { credentials: 'include' };
+const SCHOLAR_FETCH_INIT = {
+  credentials: 'include',
+  headers: {
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+  }
+};
 const PROFILE_FETCH_TIMEOUT_MS = 20000;
 
 async function fetchWithTimeout(url, init, timeoutMs = PROFILE_FETCH_TIMEOUT_MS) {
@@ -1268,12 +1273,13 @@ function ccNoteFailure(st, job, err) {
   st.lastError = msg;
 }
 
-function ccApplyBlock(st, src) {
+function ccApplyBlock(st, src, reason) {
   st.blockStreak[src] = (st.blockStreak[src] || 0) + 1;
   const ms = src === 'gs'
     ? CC_GS_BACKOFF_HOURS[Math.min(st.blockStreak.gs - 1, CC_GS_BACKOFF_HOURS.length - 1)] * 3600 * 1000
     : CC_S2_BACKOFF_MS;
   st.blocked[src] = Date.now() + ms;
+  if (reason) st.lastError = String(reason).slice(0, 200);
 }
 
 function ccCooldown(st, src, ms) {
@@ -1340,6 +1346,9 @@ async function ccFetchGsPage(citesId, start, opts) {
   try {
     res = await requestOnce(url, SCHOLAR_FETCH_INIT, 30000);
   } catch (err) {
+    // A timeout is usually a transient network/proxy hiccup, not a captcha.
+    // Let callers cool down briefly without escalating the 2h/6h/24h streak.
+    if (/请求超时/.test(String(err && err.message || ''))) throw err;
     // A redirect to the verification page leaves google.com, which the
     // extension has no permission for, so fetch fails outright instead of
     // returning the 429. Offline is the only other plausible cause.
@@ -1359,6 +1368,7 @@ async function ccFetchGsDetail(gsId, rawUrl) {
   try {
     res = await requestOnce(url, SCHOLAR_FETCH_INIT, 25000);
   } catch (err) {
+    if (/请求超时/.test(String(err && err.message || ''))) throw err;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) throw err;
     throw new CcBlocked('gs', `Scholar 论文详情页无法读取，可能被重定向到人机验证页（${err.message}）`);
   }
@@ -1405,11 +1415,15 @@ function fetchCombined(settings, opts) {
         gsPapers = fetchedGs;
         st.gsSeen = ccSlimPapers(gsPapers);
         st.gsSeenAt = now;
+        if (force) {
+          st.blocked.gs = 0;
+          st.blockStreak.gs = 0;
+        }
       }
     } else {
       gsErr = gsOutcome.reason;
       const msg = String(gsErr && gsErr.message || gsErr);
-      if (/人机验证|HTTP 429|HTTP 503/i.test(msg)) ccApplyBlock(st, 'gs');
+      if (/人机验证|HTTP 429|HTTP 503/i.test(msg)) ccApplyBlock(st, 'gs', msg);
       else ccCooldown(st, 'gs', CC_GS_ODD_PAGE_COOLDOWN_MS);
       if (hasGsCache) {
         gsPapers = st.gsSeen;
@@ -1637,7 +1651,7 @@ async function ccRunS2Job(st, job) {
     return true;
   } catch (err) {
     // A block sets st.blocked.s2, which keeps every later S2 job from running.
-    if (err instanceof CcBlocked) ccApplyBlock(st, 's2');
+    if (err instanceof CcBlocked) ccApplyBlock(st, 's2', err.message);
     else ccNoteFailure(st, job, err);
     return false;
   }
@@ -1656,7 +1670,11 @@ async function ccRunGsDetailJob(st, job, budget) {
   try {
     parsed = await ccFetchGsDetail(job.gsId, job.url);
   } catch (err) {
-    if (err instanceof CcBlocked) ccApplyBlock(st, 'gs'); else ccNoteFailure(st, job, err);
+    if (err instanceof CcBlocked) ccApplyBlock(st, 'gs', err.message);
+    else {
+      ccNoteFailure(st, job, err);
+      if (/请求超时/.test(String(err && err.message || ''))) ccCooldown(st, 'gs', CC_GS_ODD_PAGE_COOLDOWN_MS);
+    }
     return { budget: 0, progressed: false };
   }
   if (parsed.kind === 'unknown') {
@@ -1721,7 +1739,11 @@ async function ccRunGsIncrementalJob(st, job, budget) {
       page = await ccFetchGsPage(citesId, cur.start, { sortByDate: true });
     } catch (err) {
       st.cursor = cur;
-      if (err instanceof CcBlocked) ccApplyBlock(st, 'gs'); else ccNoteFailure(st, job, err);
+      if (err instanceof CcBlocked) ccApplyBlock(st, 'gs', err.message);
+      else {
+        ccNoteFailure(st, job, err);
+        if (/请求超时/.test(String(err && err.message || ''))) ccCooldown(st, 'gs', CC_GS_ODD_PAGE_COOLDOWN_MS);
+      }
       return { budget: 0, progressed: false };
     }
     if (page.kind === 'unknown') {
@@ -1794,7 +1816,11 @@ async function ccRunGsJob(st, job, budget) {
       page = await ccFetchGsPage(citesId, cur.start);
     } catch (err) {
       st.cursor = cur;
-      if (err instanceof CcBlocked) ccApplyBlock(st, 'gs'); else ccNoteFailure(st, job, err);
+      if (err instanceof CcBlocked) ccApplyBlock(st, 'gs', err.message);
+      else {
+        ccNoteFailure(st, job, err);
+        if (/请求超时/.test(String(err && err.message || ''))) ccCooldown(st, 'gs', CC_GS_ODD_PAGE_COOLDOWN_MS);
+      }
       return { budget: 0, progressed: false };
     }
     if (page.kind === 'unknown') {
