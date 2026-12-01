@@ -423,6 +423,7 @@ var CrossCheck = (function () {
       gsReqLog: [],
       paused: false,
       cursor: null,
+      incCursor: null,
       blocked: { gs: 0, s2: 0 },
       blockStreak: { gs: 0, s2: 0 },
       failures: {},
@@ -471,7 +472,8 @@ var CrossCheck = (function () {
       blockStreak: { ...base.blockStreak, ...(isObj(raw.blockStreak) ? raw.blockStreak : {}) },
       failures: isObj(raw.failures) ? raw.failures : {},
       status: isObj(raw.status) ? raw.status : base.status,
-      cursor: isObj(raw.cursor) ? raw.cursor : null
+      cursor: isObj(raw.cursor) ? raw.cursor : null,
+      incCursor: isObj(raw.incCursor) ? raw.incCursor : null
     };
     const staleSummary = raw.version !== STATE_VERSION
       || (out.summary && (!Number.isFinite(out.summary.totalGsCount) || !Number.isFinite(out.summary.dedupPapers)));
@@ -762,12 +764,18 @@ var CrossCheck = (function () {
         });
       }
     }
+    const activeFullPk = state.cursor && state.cursor.mode === 'full' ? state.cursor.pk : '';
     jobs.sort((a, b) => {
       if (a.src !== b.src) return a.src === 's2' ? -1 : 1;
       const oa = GS_MODE_ORDER[a.mode] ?? 9;
       const ob = GS_MODE_ORDER[b.mode] ?? 9;
       if (oa !== ob) return oa - ob;
       if (a.mode === 'detail') return b.count - a.count;
+      // Finish an in-progress full scan before starting another full scan so
+      // its multi-day cursor is never evicted.
+      if (a.mode === 'full' && activeFullPk && (a.pk === activeFullPk) !== (b.pk === activeFullPk)) {
+        return a.pk === activeFullPk ? -1 : 1;
+      }
       return a.count - b.count;   // small lists first so progress shows early
     });
     return jobs;

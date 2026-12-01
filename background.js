@@ -1838,10 +1838,12 @@ function ccNextStart(page, cur) {
 
 // Incremental date-sorted (scisbd=1) Scholar fetch: pulls only recent additions
 // and stops as soon as the delta is found or consecutive known works appear.
+// Uses its own `st.incCursor` so an incremental check on one paper never wipes
+// an in-progress multi-day full scan (`st.cursor`) on a high-citation paper.
 async function ccRunGsIncrementalJob(st, job, budget) {
   const citesId = st.targets[job.pk].gs.citesId;
-  let cur = st.cursor;
-  if (!(cur && cur.pk === job.pk && cur.mode === 'incremental' && cur.count === job.count && cur.citesId === citesId)) {
+  let cur = st.incCursor;
+  if (!(cur && cur.pk === job.pk && cur.mode === 'incremental' && cur.citesId === citesId)) {
     cur = {
       pk: job.pk,
       mode: 'incremental',
@@ -1864,7 +1866,7 @@ async function ccRunGsIncrementalJob(st, job, budget) {
     try {
       page = await ccFetchGsPage(citesId, cur.start, { sortByDate: true });
     } catch (err) {
-      st.cursor = cur;
+      st.incCursor = cur;
       if (err instanceof CcBlocked) ccApplyBlock(st, 'gs', err.message, err.url);
       else {
         ccNoteFailure(st, job, err);
@@ -1873,7 +1875,7 @@ async function ccRunGsIncrementalJob(st, job, budget) {
       return { budget: 0, progressed: false };
     }
     if (page.kind === 'unknown') {
-      st.cursor = cur;
+      st.incCursor = cur;
       ccNoteFailure(st, job, new Error('Google Scholar 返回了无法识别的页面（页面结构可能已变化）'));
       ccCooldown(st, 'gs', CC_GS_ODD_PAGE_COOLDOWN_MS);
       return { budget: 0, progressed: false };
@@ -1882,7 +1884,7 @@ async function ccRunGsIncrementalJob(st, job, budget) {
     if (page.kind === 'empty') {
       // No hits within scisbd=1's recent window; settle with whatever was found.
       CrossCheck.mergeIncremental(st, job.pk, 'gs', cur.added, job.count, Date.now());
-      st.cursor = null;
+      st.incCursor = null;
       delete st.failures[ccFailKey(job)];
       st.blockStreak.gs = 0;
       await ccSave(st);
@@ -1902,19 +1904,19 @@ async function ccRunGsIncrementalJob(st, job, budget) {
     const next = step.stop ? null : ccNextStart(page, { start: cur.start, total: page.total });
     if (next != null) {
       cur.start = next;
-      st.cursor = cur;
+      st.incCursor = cur;
       await ccSave(st);
       continue;
     }
 
     CrossCheck.mergeIncremental(st, job.pk, 'gs', cur.added, job.count, Date.now());
-    st.cursor = null;
+    st.incCursor = null;
     delete st.failures[ccFailKey(job)];
     st.blockStreak.gs = 0;
     await ccSave(st);
     return { budget, progressed: true };
   }
-  st.cursor = cur;
+  st.incCursor = cur;
   await ccSave(st);
   return { budget: 0, progressed: false };
 }
@@ -1928,8 +1930,14 @@ async function ccRunGsJob(st, job, budget) {
 
   const citesId = st.targets[job.pk].gs.citesId;
   let cur = st.cursor;
-  if (!(cur && cur.pk === job.pk && cur.mode === 'full' && cur.count === job.count && cur.citesId === citesId)) {
-    cur = { pk: job.pk, mode: 'full', count: job.count, citesId, start: 0, total: null, items: [] };
+  // Do NOT require cur.count === job.count: a high-citation paper takes days to
+  // scan and will gain +1/+2 citations mid-scan. Finish from the saved offset,
+  // record `startCount` as the baseline count, and let the next scisbd=1
+  // incremental pass sweep up any citations that arrived during the scan.
+  if (!(cur && cur.pk === job.pk && cur.mode === 'full' && cur.citesId === citesId)) {
+    cur = { pk: job.pk, mode: 'full', startCount: job.count, count: job.count, citesId, start: 0, total: null, items: [] };
+  } else if (!Number.isFinite(cur.startCount)) {
+    cur.startCount = cur.count || job.count;
   }
   while (budget > 0) {
     // The alarm already spaces batches apart; only pause between pages of one batch.
@@ -1978,7 +1986,8 @@ async function ccRunGsJob(st, job, budget) {
       ccCooldown(st, 'gs', CC_GS_ODD_PAGE_COOLDOWN_MS);
       return { budget: 0, progressed: false };
     }
-    CrossCheck.applyList(st, job.pk, 'gs', cur.items, job.count, Date.now(), { full: true });
+    const settledCount = cur.startCount <= job.count ? cur.startCount : job.count;
+    CrossCheck.applyList(st, job.pk, 'gs', cur.items, settledCount, Date.now(), { full: true });
     st.cursor = null;
     delete st.failures[ccFailKey(job)];
     st.blockStreak.gs = 0;
@@ -2283,6 +2292,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           st.papers = {};
           st.gsAliases = {};
           st.cursor = null;
+          st.incCursor = null;
           st.paused = false;
           st.blocked = { gs: 0, s2: 0 };
           st.blockStreak = { gs: 0, s2: 0 };

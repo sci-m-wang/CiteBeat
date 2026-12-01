@@ -366,6 +366,66 @@ let world, env;
   check('combined total upgrades to 7 (6 GS + 1 S2-only) and cursor cleared', e2.store.citations === '7' && cc(e2).cursor === null);
 }
 
+// ---- 5a. High-citation multi-day scan resilience: mid-scan +1 growth & incremental preemption ----
+{
+  say('[5a] multi-day full scan survives mid-scan +1 growth and incremental preemption on another paper');
+  const wM = makeWorld({
+    gsPapers: [
+      { id: 'big', title: 'Big High Cite Paper Spanning Multiple Days', n: 6, cites: '91' },
+      { id: 'small', title: 'Small Already Verified Paper Next Door', n: 2, cites: '92' }
+    ],
+    s2Papers: [
+      { paperId: 'sbig', title: 'Big High Cite Paper Spanning Multiple Days', citationCount: 2 },
+      { paperId: 'ssmall', title: 'Small Already Verified Paper Next Door', citationCount: 2 }
+    ],
+    s2Cites: { sbig: ['W1', 'S_Only_Big'], ssmall: ['S1', 'S_Only_Small'] },
+    gsCites: {
+      '91': { 0: { items: ['W1', 'W2'], next: 2 }, 2: { items: ['W3', 'W4'], next: 4 }, 4: { items: ['W5', 'W6'], next: null } },
+      '92': { 0: { items: ['S1', 'S2'], next: null } }
+    },
+    gsRecent: {
+      '91': { 0: { items: ['W7_MidScan', 'W6', 'W5'], next: null } },
+      '92': { 0: { items: ['S3_New', 'S2', 'S1'], next: null } }
+    }
+  });
+  const eM = await makeEnv(base(), wM.handler);
+  await eM.mod.updateCitations({ crossCheckForce: true });
+  await settle(eM);
+  // Tick 1 finished small (count=2, 1 page). Now tick 2 starts big at page 1 (start=0 -> cursor at start=2).
+  ago(eM); await eM.mod.ccTick({ force: true });
+  check('big scan started and saved cursor at offset 2', cc(eM).cursor && cc(eM).cursor.pk === 's:sbig' && cc(eM).cursor.start === 2, JSON.stringify(cc(eM).cursor));
+
+  // NOW two things happen mid-scan:
+  //   1. big grows +1 (6 -> 7) while only 1/3 scanned!
+  //   2. small ALSO grows +1 (2 -> 3) and schedules an incremental scisbd=1 job!
+  wM.gsPapers[0].n = 7;
+  wM.gsPapers[1].n = 3;
+  wM.reset(); ago(eM);
+  await eM.mod.updateCitations({ crossCheckForce: true });
+  await settle(eM);
+  // Incremental job on small ran first (using st.incCursor), leaving big's st.cursor intact at offset 2!
+  check('incremental job on small did NOT wipe big full-scan cursor',
+    wM.log.gsPages.some(p => p.cites === '92' && p.sortByDate)
+    && cc(eM).cursor && cc(eM).cursor.pk === 's:sbig' && cc(eM).cursor.start === 2,
+    JSON.stringify({ pages: wM.log.gsPages, cur: cc(eM).cursor }));
+
+  // Next 2 ticks resume big from [2, 4] (NEVER restarting from 0 despite 6 -> 7!),
+  // settle fullAt at startCount=6, then 1 final scisbd=1 tick catches W7_MidScan!
+  wM.reset();
+  ago(eM); await eM.mod.ccTick({ force: true });
+  ago(eM); await eM.mod.ccTick({ force: true });
+  check('big resumed from [2, 4] without restarting from 0 despite mid-scan +1',
+    eq(wM.log.gsPages.map(p => ({ s: p.start, d: p.sortByDate })), [{ s: 2, d: false }, { s: 4, d: false }]),
+    JSON.stringify(wM.log.gsPages));
+  check('full scan settled at startCount=6 with fullAt > 0 and queued 1-page incremental sweep',
+    cc(eM).cursor === null && cc(eM).papers['s:sbig'].gs.count === 6 && cc(eM).papers['s:sbig'].gs.fullAt > 0);
+
+  wM.reset(); ago(eM); await eM.mod.ccTick({ force: true });
+  check('mid-scan +1 arrival (W7_MidScan) swept up in 1 single scisbd=1 request',
+    wM.log.gsPages.length === 1 && wM.log.gsPages[0].sortByDate === true && cc(eM).summary.complete === true && rowOf(eM, 'Big').union === 8,
+    JSON.stringify({ pages: wM.log.gsPages, row: rowOf(eM, 'Big') }));
+}
+
 // ---- 5b. Hourly quota cap, backoff profile silence, pause toggle, and boot skip ----
 {
   say('[5b] human-speed quota cap, backoff profile silence, pause/resume, and reload skip');
