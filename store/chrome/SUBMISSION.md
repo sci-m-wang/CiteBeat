@@ -10,10 +10,10 @@
 
 | 项 | 状态 | 说明 |
 |---|---|---|
-| 扩展包 | 就绪 | `dist/citebeat-0.3.5.zip`（18 文件，无冗余） |
+| 扩展包 | 就绪 | `dist/citebeat-0.5.0.zip`（19 文件，无冗余） |
 | 隐私政策 URL | 就绪 | https://sci-m-wang.github.io/CiteBeat/privacy/ |
 | 128×128 图标 | 就绪 | 已在包内 |
-| 截图 ×3 | 就绪 | `store/screenshot-{1,2,3}-*.png`，1280×800，已对齐 v0.3.x 界面 |
+| 截图 ×3 | 就绪 | `store/screenshot-{1,2,3}-*.png`，1280×800，已对齐 v0.5.0 界面 |
 | 小宣传图 440×280 | 可选 | `store/promo-small-440x280.png` |
 
 ---
@@ -45,15 +45,19 @@ CiteBeat · Citation Tracker
 
 ### Summary / 简短说明（≤ 132 字符）
 ```
-Track citation growth of your papers via Google Scholar or Semantic Scholar, with per-paper baselines.
+Track paper citations via Google Scholar, Semantic Scholar, or CiteBeat Combined (deduplicated union), with per-paper baselines.
 ```
 
 ### Detailed description
 ```
 CiteBeat tracks how your academic papers accumulate citations over time,
-using Google Scholar or Semantic Scholar as the data source.
+using Google Scholar, Semantic Scholar, or CiteBeat Combined (a deduplicated
+union layered across both sources).
 
 WHAT IT DOES
+• Three selectable data sources: Google Scholar, Semantic Scholar, and
+  CiteBeat Combined (per-paper deduplicated GS ∪ S2 union with automatic
+  merged-version detection and low-request date-sorted incremental sync)
 • Shows your total citation count on the toolbar badge
 • Records a per-paper baseline so you can see exactly which papers gained
   citations in the current period, not just the total
@@ -119,28 +123,40 @@ the user configures, and the periodic check for the optional reporting
 feature.
 ```
 
+**`scripting`**
+```
+Used strictly on https://scholar.google.com/* (already in host_permissions)
+when the user selects the "CiteBeat Combined" source. Chrome MV3 service
+workers are cross-site to scholar.google.com and strip SameSite=Lax session
+cookies even with credentials:'include'. CiteBeat briefly opens an inactive
+static page on scholar.google.com/intl/en/scholar/about.html, executes a
+same-origin fetch() for the user's own public Scholar pages, and immediately
+closes the tab. The extension never reads, stores, logs, or forwards any
+cookies.
+```
+
 **Host: `https://scholar.google.com/*`**
 ```
 Fetches the public Google Scholar profile page of the author ID the user
 entered, in order to read the total citation count, h-index, i10-index,
-and the per-paper citation list. If the user turns on the optional cross-source
-verification, it also reads the "cited by" list of each of the user's own papers
-(scholar.google.com/scholar?cites=...), paced to a few pages per minute and
-stopped for hours as soon as Scholar asks for verification. Requests use credentials: 'include' so the
-browser attaches the user's own existing scholar.google.com cookies, exactly
-as when the user visits the page. Without them Scholar treats the request
-like an anonymous private window and demands human verification. The
-extension cannot read these cookies and never stores or forwards them.
-Requests to Semantic Scholar and to the user's reporting target use
+and the per-paper citation list. When the user selects "CiteBeat Combined",
+it also reads the "cited by" list (scholar.google.com/scholar?cites=...,
+using scisbd=1 date-sorted incremental checks after initial calibration) and
+merged-version detail pages (view_op=view_citation) for the user's own
+papers, paced to 1 page every 5-8 minutes (capped at 8/hour and 30/day) and
+silenced for hours as soon as Scholar asks for verification. Requests carry
+the browser's own existing scholar.google.com session cookies via the
+same-origin Scholar context without the extension ever reading or storing
+cookies. Requests to Semantic Scholar and to the user's reporting target use
 credentials: 'omit'.
 ```
 
 **Host: `https://api.semanticscholar.org/*`**
 ```
 Calls the official public Semantic Scholar Graph API for the author ID the
-user entered, to read citation counts and paper metadata and, if the user turns on
-cross-source verification, the list of works citing each of the user's papers. This is an
-alternative data source the user can select instead of Google Scholar.
+user entered, to read citation counts and paper metadata and, when using
+"CiteBeat Combined", the list of works citing each of the user's paired
+papers (credentials: 'omit').
 ```
 
 **Optional hosts: `https://*/*`, `http://*/*`** ← 审核重点

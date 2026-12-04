@@ -142,7 +142,7 @@ const STUB = `<script>
       sendMessage: () => Promise.resolve({ ok: true }),
       openOptionsPage: noop,
       getURL: (p) => p,
-      getManifest: () => ({ version: '0.3.2' })
+      getManifest: () => ({ version: '0.5.0' })
     },
     permissions: {
       contains: () => Promise.resolve(true),

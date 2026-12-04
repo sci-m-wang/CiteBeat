@@ -1,0 +1,91 @@
+id: record-0016
+timestamp: 2026-12-04T00:00:00Z
+summary: >-
+  Released CiteBeat v0.5.0 featuring the unified "CiteBeat Combined" (Google
+  Scholar ∪ Semantic Scholar) data source layer, verified end-to-end across all
+  26 real papers (including a 628-citation paper) in Chrome with zero errors.
+  Key milestones completed after record-0015:
+  - Fixed v1->v2 CrossCheck summary migration, immediate reload/startup badge
+    restoration, and 20s profile fetch timeouts.
+  - Added automatic Google Scholar merged-version detection via clean canonical
+    view_citation URLs (stripping ephemeral &sgst=/&ntpr= tokens that return
+    HTTP 404 once stale), automatically folding renamed S2 versions (e.g.
+    MM-BigBench into MM-InstructEval) and same-title S2 duplicates without
+    spurious baseline drops.
+  - Solved Chrome MV3 cross-site SameSite=Lax cookie stripping via
+    scholarFetchSameOrigin() (using the minimal "scripting" permission scoped
+    strictly to https://scholar.google.com/* on a brief inactive about.html
+    anchor tab, never reading cookies), plus direct /scholar? verify links.
+  - Enforced human-speed Scholar quotas (1 page per tick, 5-8 min jitter,
+    8/hour and 30/day rolling caps), complete backoff silence, 15-minute
+    reload fetch skip, timeout non-escalation, and one-click pause/resume.
+  - Protected multi-day high-citation full scans from cursor resets on mid-scan
+    citation growth (resuming by pk/mode/citesId and sweeping mid-scan arrivals
+    with a 1-page scisbd=1 pass) and isolated incremental cursors (st.incCursor).
+  - Updated manifest, locales, store submission materials, refreshed real UI
+    and store screenshots, packaged dist/citebeat-0.5.0.zip, and published tag
+    and GitHub Release v0.5.0.
+participation_mode:
+  - architecture
+  - implementation
+  - verification
+  - release
+participation_intensity: substantial
+autonomy_mode: human-directed
+artifacts:
+  - manifest.json
+  - _locales/en/messages.json
+  - _locales/zh_CN/messages.json
+  - background.js
+  - crosscheck.js
+  - options/options.html
+  - options/options.js
+  - popup/popup.html
+  - popup/popup.css
+  - popup/popup.js
+  - share/share.js
+  - README.md
+  - PRIVACY.md
+  - store/chrome/SUBMISSION.md
+  - store/edge/SUBMISSION.md
+  - docs/screenshot-popup.png
+  - docs/screenshot-options.png
+  - store/screenshot-1-popup.png
+  - store/screenshot-2-options.png
+  - store/screenshot-3-hero.png
+  - scripts/lib/harness.mjs
+  - scripts/render_ui.mjs
+  - scripts/test_crosscheck.mjs
+  - scripts/test_crosscheck_flow.mjs
+participants:
+  originators:
+    - wangm
+  reviewers:
+    - wangm
+  stewards:
+    - wangm
+  humans:
+    - wangm
+  agents:
+    - lumen
+provenance:
+  prompt_mode: summary
+  prompt_summary: >-
+    User verified full multi-day real-browser calibration across all papers in
+    Chrome and approved bumping and publishing CiteBeat v0.5.0 before starting
+    the v0.5.1 three-tier hybrid algorithm for ultra-high-citation papers.
+validation:
+  review_status: approved
+  validation_mode:
+    - live_browser_verification
+    - automated_checks
+    - visual_inspection
+  checks:
+    - Full multi-day Chrome run completed all papers (including 628-citation paper, automatic MM-InstructEval + MM-BigBench merge, and 30/day rolling quota) with zero errors
+    - node scripts/test_background.mjs (38 passed)
+    - node scripts/test_crosscheck.mjs (105 passed)
+    - node scripts/test_crosscheck_flow.mjs (90 passed)
+    - Rendered docs/ and 1280x800 store/ screenshots inspected visually
+    - powershell -File pack.ps1 produced dist/unpacked/ and dist/citebeat-0.5.0.zip (19 entries)
+  open_items:
+    - v0.5.1 roadmap: three-tier hybrid algorithm (batched cites+q membership oracle + stratified sampling) for >1,000-citation papers and OpenAlex integration

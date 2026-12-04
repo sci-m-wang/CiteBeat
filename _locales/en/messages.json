@@ -4,7 +4,7 @@
     "description": "Extension display name."
   },
   "extDesc": {
-    "message": "Track citation growth of your papers via Google Scholar or Semantic Scholar, with per-paper baselines.",
+    "message": "Track paper citations via Google Scholar, Semantic Scholar, or CiteBeat Combined (deduplicated union), with per-paper baselines.",
     "description": "Extension short description shown in store and browser."
   },
   "actionTitle": {

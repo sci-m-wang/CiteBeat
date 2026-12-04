@@ -92,8 +92,8 @@ def shot1():
     bullets = [
         "• 按论文粒度记录基线",
         "• 引用减少或被合并也单独列出",
-        "• 内置引用趋势图",
-        "• 支持 Google Scholar / Semantic Scholar",
+        "• 内置引用趋势图与双源构成",
+        "• 支持 GS / S2 / CiteBeat 综合去重",
     ]
     y = 305
     for b in bullets:
@@ -107,13 +107,13 @@ def shot1():
 def shot2():
     """Options 界面"""
     canvas = Image.new("RGBA", (W, H), BG + (255,))
-    make_header(canvas, "灵活配置", "双数据源切换 · 自动统计周期 · 可选主页上报")
+    make_header(canvas, "灵活配置", "三数据源切换 · 自动统计周期 · 可选主页上报")
 
     opts = Image.open(DOCS / "screenshot-options.png").convert("RGBA")
     # The options page is far taller than the 1280x800 canvas. Scaling the
     # whole page down makes the text unreadable, so crop to the top section
     # instead. Raise CROP if the page grows and the cut lands mid-field.
-    CROP = 0.54
+    CROP = 0.52
     opts = opts.crop((0, 0, opts.width, int(opts.height * CROP)))
 
     MAX_W, MAX_H = 700, 560
@@ -128,10 +128,10 @@ def shot2():
     bf = load_font(22)
     draw.text((830, 240), "按你的习惯配置", fill=ACCENT, font=tf)
     bullets = [
-        "• 双数据源随时切换",
+        "• GS / S2 / CiteBeat 综合随时切换",
+        "• 慢速保护配额 + 一键暂停校准",
         "• 手动 / 每周 / 每月 / 每 N 天",
         "• 可选上报到自己的主页",
-        "• 数据默认仅存本地",
     ]
     y = 305
     for b in bullets:
@@ -159,27 +159,43 @@ def shot3():
     sw = draw.textlength(slogan, font=sub)
     draw.text(((W - sw) // 2, 240), slogan, fill=SUB, font=sub)
 
-    # 两个数据源卡
-    def card(x, y, w, h, title_text, desc):
+    # 三个数据源卡
+    def card(x, y, w, h, title_text, desc, highlight=False):
         draw.rounded_rectangle(
             (x, y, x + w, y + h),
             radius=20,
-            fill=(255, 255, 255),
-            outline=(226, 232, 240),
+            fill=(242, 247, 255) if highlight else (255, 255, 255),
+            outline=ACCENT if highlight else (226, 232, 240),
             width=2,
         )
-        draw.text((x + 28, y + 28), title_text, fill=ACCENT, font=tag)
-        draw.text((x + 28, y + 70), desc, fill=TEXT, font=load_font(20))
+        draw.text((x + 26, y + 28), title_text, fill=ACCENT, font=tag)
+        draw.text((x + 26, y + 72), desc, fill=TEXT, font=load_font(20))
 
     card(
-        180,
+        80,
         360,
-        420,
+        340,
         220,
         "Google Scholar",
-        "抓取作者主页\n总引用 + 论文明细\n更新及时",
+        "抓取作者主页\n覆盖全面\n更新及时",
     )
-    card(680, 360, 420, 220, "Semantic Scholar", "官方 Graph API\n结构化数据\n更稳定")
+    card(
+        470,
+        360,
+        340,
+        220,
+        "Semantic Scholar",
+        "官方 Graph API\n结构化数据\n稳定快速",
+    )
+    card(
+        860,
+        360,
+        340,
+        220,
+        "CiteBeat 综合",
+        "GS ∪ S2 逐篇去重\n自动识别多版本合并\n低请求增量校准",
+        highlight=True,
+    )
 
     # 底部说明
     foot = load_font(20)

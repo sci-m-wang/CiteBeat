@@ -51,22 +51,23 @@ CiteBeat · 引用追踪
 
 ### 简短说明（≤ 200 字符）
 ```
-听见你引用的节拍。Chrome / Edge 扩展，通过 Google Scholar 或 Semantic Scholar 自动追踪学术论文的引用增长，按论文粒度记录基线，实时提示新增引用。
+听见你引用的节拍。Chrome / Edge 扩展，支持 Google Scholar、Semantic Scholar 与 CiteBeat 综合去重并集，按论文粒度记录基线，追踪引用增长。
 ```
 
 ### 详细说明（Long description）
 ```
-CiteBeat 是一个轻量级浏览器扩展，用于自动追踪你在 Google Scholar 或
-Semantic Scholar 上的论文引用变化。
+CiteBeat 是一个轻量级浏览器扩展，用于自动追踪你在 Google Scholar、
+Semantic Scholar 以及两者去重并集（CiteBeat 综合）上的论文引用变化。
 
 核心功能
 ━━━━━━━━━━━━━━━
 • 徽章实时显示作者总引用数
-• 按论文粒度记录引用基线，本周期新增一目了然
-• 双数据源可切换：Google Scholar / Semantic Scholar
-• 可配置刷新间隔（15 分钟起），避免过频抓取
-• 手动刷新 / 一键重置基线
-• 新引用到来时桌面通知提醒
+• 三数据源可切换：Google Scholar / Semantic Scholar / CiteBeat 综合（GS ∪ S2 逐篇去重并集）
+• 自动识别 GS 多版本合并与 S2 同名版本，避免改名论文重复计数
+• 低请求增量校准：按时间倒序（scisbd=1）早停、单源跳过、无 S2 独有项数学短路、人类浏览节奏配额（每小时 ≤ 8 / 每天 ≤ 30）与一键暂停
+• 按论文粒度记录引用基线，本周期新增与减少一目了然
+• 本地趋势折线图与一键 PNG 分享图
+• 可选主页数据上报（自定义节点或 GitHub Pages，默认关闭）
 
 使用场景
 ━━━━━━━━━━━━━━━
@@ -114,9 +115,10 @@ Edge 条目后台有"权限使用说明"（justification）文本框，逐项填
 
 | 权限 | 说明 |
 |---|---|
-| `storage` | 在浏览器本地保存引用基线与用户设置 |
-| `alarms` | 定时触发后台引用数据刷新与可选的上报检查 |
-| Host: `https://scholar.google.com/*` | 抓取用户 Google Scholar 作者主页的公开引用数据 |
+| `storage` | 在浏览器本地保存引用基线、本地引文底账与用户设置 |
+| `alarms` | 定时触发后台引用数据刷新、慢速校准与可选的上报检查 |
+| `scripting` | 仅作用于 `https://scholar.google.com/*`：由于 MV3 后台跨站 `fetch` 会剥离 `SameSite=Lax` 会话 cookie，使用“CiteBeat 综合”时会在后台静默打开 Scholar 静态说明页执行同源请求后立即关闭；扩展不读取、不存储、不转发任何 cookie |
+| Host: `https://scholar.google.com/*` | 抓取用户 Google Scholar 作者主页及（选择“CiteBeat 综合”时）本人论文的公开引文与多版本详情页 |
 | Host: `https://api.semanticscholar.org/*` | 调用 Semantic Scholar 官方公开 Graph API |
 | Optional host: `https://*/*`, `http://*/*` | 可选功能：把用户本人的引用快照同步到**用户自己配置**的位置 —— 自填的节点地址，或用户自己的 GitHub 仓库（`api.github.com`，用于 GitHub Pages 主页）。默认关闭；地址无法预知，故声明为通配。实际访问范围由浏览器在运行时逐域名向用户请求授权，用户不授权则不会发送。 |
 
@@ -152,11 +154,16 @@ The extension:
     The extension cannot read, store or forward these cookies. Requests
     to Semantic Scholar and to the optional reporting target never carry
     cookies.
-  - An optional, off-by-default cross-source verification feature also reads
-    the "cited by" list of the user's own papers from the same two hosts
-    (scholar.google.com/scholar?cites=..., api.semanticscholar.org/.../citations),
-    a few pages per minute, and stops for hours if Scholar asks for verification.
-    No new host or permission is involved.
+  - When the user selects the "CiteBeat Combined" source, the extension also
+    reads the "cited by" list (using scisbd=1 date-sorted incremental checks
+    after initial calibration) and merged-version detail pages
+    (view_op=view_citation) for the user's own papers from the same two hosts,
+    paced to 1 Scholar page every 5-8 minutes (capped at 8/hour and 30/day)
+    with full backoff silence on rate limits and a one-click pause control.
+    The "scripting" permission is used strictly on https://scholar.google.com/*
+    via a brief inactive static page (about.html) so Chrome attaches existing
+    SameSite=Lax session cookies on same-origin fetch without the extension
+    ever reading or storing any cookies.
 
 About the broad optional_host_permissions ("https://*/*", "http://*/*"):
 
