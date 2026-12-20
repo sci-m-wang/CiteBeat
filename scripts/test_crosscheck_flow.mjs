@@ -609,6 +609,50 @@ let world, env;
     JSON.stringify({ ready: model.ready, source: model.source, trackingKey: model.trackingKey, periodDelta: model.periodDelta }));
 }
 
+// ---- 9b. Optional citing-paper lists in the snapshot come from the local ledger ----
+{
+  say('[9b] citedBy lists in combined mode use only the stored ledger');
+  const runColdStart = async (extra) => {
+    const w = makeWorld();
+    const e = await makeEnv(base(extra), w.handler);
+    await e.mod.updateCitations({ crossCheckForce: true });
+    await settle(e);
+    for (let t = 0; t < 3; t++) { ago(e); await e.mod.ccTick({ force: true }); }
+    return { w, e };
+  };
+  const off = await runColdStart({});
+  const on = await runColdStart({ endpointIncludeCitedBy: true });
+  check('the option does not change how many Scholar / S2 requests are made',
+    on.w.log.gsPages.length === off.w.log.gsPages.length && on.w.log.gsDetails.length === off.w.log.gsDetails.length
+    && on.w.log.s2Cites.length === off.w.log.s2Cites.length && on.w.log.profile === off.w.log.profile,
+    JSON.stringify({ on: on.w.log, off: off.w.log }));
+
+  const offSnap = (await off.e.send({ type: 'previewSnapshot' })).snapshot;
+  check('option off: no citedBy fields', offSnap.papers.every(p => !('citedBy' in p) && !('citedByComplete' in p)));
+
+  const before = on.e.fetchLog.length;
+  const snap = (await on.e.send({ type: 'previewSnapshot' })).snapshot;
+  check('building the snapshot sends no request', on.e.fetchLog.length === before);
+  const byTitle = (prefix) => snap.papers.find(p => p.title.startsWith(prefix));
+  const alpha = byTitle('Alpha');
+  const src = Object.fromEntries(alpha.citedBy.map(i => [i.title, i.sources.join('+')]));
+  check('Alpha lists the deduplicated union A..E with the sources of each work',
+    alpha.citedBy.length === 5 && src['Work A'] === 'semanticscholar' && src['Work B'] === 'scholar+semanticscholar'
+    && src['Work C'] === 'scholar+semanticscholar' && src['Work D'] === 'scholar' && src['Work E'] === 'scholar',
+    JSON.stringify(alpha.citedBy));
+  check('Alpha is complete and its items carry year and the stored links',
+    alpha.citedByComplete === true && alpha.citedBy.every(i => i.year === 2025 || i.year === 2026)
+    && alpha.citedBy.find(i => i.title === 'Work D').url === 'https://x.example/Work%20D'
+    && alpha.citedBy.find(i => i.title === 'Work A').url === 'https://www.semanticscholar.org/paper/cWork%20A',
+    JSON.stringify(alpha.citedBy));
+  check('Beta lists X, Y, Z', byTitle('Beta').citedBy.map(i => i.title).sort().join(',') === 'Work X,Work Y,Work Z');
+  const gamma = byTitle('Gamma');
+  const delta = byTitle('Delta');
+  check('single-source papers have no stored list and say so',
+    gamma.citedBy.length === 0 && gamma.citedByComplete === false && delta.citedBy.length === 0 && delta.citedByComplete === false);
+  check('counts and schema version unchanged', alpha.citations === 5 && snap.metrics.citations === 20 && snap.schemaVersion === 1);
+}
+
 // ---- 10. Manual buttons & switching away clears alarm ----
 {
   say('[10] manual run/reset and source switch cleanup');

@@ -1001,6 +1001,45 @@ var CrossCheck = (function () {
     };
   }
 
+  // The stored citing works of one paper as { items, complete }, for reports.
+  // Built only from the local ledger, never from a request. Complete means
+  // every source counted for the paper has a full list stored at its current
+  // count (Scholar's 1,000-result cap and a pending Scholar increment both
+  // leave it incomplete). Sources may list fewer works than they count, so a
+  // complete list can still be shorter than the paper's citation count.
+  // Single-source papers have no stored list.
+  const SOURCE_NAMES = [[BIT.gs, 'scholar'], [BIT.s2, 'semanticscholar']];
+  function citedByFor(state, pk, now) {
+    const t = state && state.targets ? state.targets[pk] : null;
+    if (!t) return { items: [], complete: false };
+    const e = state.papers[pk];
+    const items = [];
+    for (const c of Object.values((e && e.cites) || {})) {
+      if (!c || !c.s) continue;
+      items.push({
+        title: c.t,
+        year: Number.isFinite(c.y) ? c.y : null,
+        url: c.u || null,
+        sources: SOURCE_NAMES.filter(([bit]) => c.s & bit).map(([, name]) => name)
+      });
+    }
+    items.sort((a, b) => (b.year || 0) - (a.year || 0) || String(a.title).localeCompare(String(b.title)));
+
+    const g = t.gs ? (t.gs.count || 0) : 0;
+    let complete;
+    if (needsDedup(t)) {
+      const gsState = planGsSide(t, e, now || Date.now()).state;
+      complete = isS2Fresh(t.s2, e && e.s2)
+        && (gsState === 'fresh' || gsState === 'tolerated_drop')
+        && g <= GS_RESULT_CAP;
+    } else if (needsS2OnlyDedup(t)) {
+      complete = isS2Fresh(t.s2, e && e.s2);
+    } else {
+      complete = g + s2LowerBound(t.s2) === 0;
+    }
+    return { items, complete };
+  }
+
   // Rolling hourly/daily quota guard for Google Scholar citing/detail requests.
   function gsQuotaInfo(state, now) {
     const ts = now || Date.now();
@@ -1106,7 +1145,7 @@ var CrossCheck = (function () {
     classifyCitesPage, parseCitesPage, parseS2Citations,
     pairPapers, buildTargets, needsDedup, countCites,
     newState, normalizeState, applyList, mergeIncremental, stepGsIncremental,
-    reconcile, planGsSide, pendingDetailJobs, pendingJobs, summarize, buildCombinedSnapshot,
+    reconcile, planGsSide, pendingDetailJobs, pendingJobs, summarize, buildCombinedSnapshot, citedByFor,
     gsQuotaInfo, recordGsRequest, describeStatus,
     GS_RESULT_CAP, GS_HOURLY_CAP, GS_DAILY_CAP, GS_INC_MAX_DELTA, GS_INC_COOLDOWN_MS,
     GS_INC_STOP_KNOWN, GS_INC_MAX_PAGES, GS_SMALL_PAPER_MAX, GS_DROP_MIN, GS_DROP_RATIO, SOURCES

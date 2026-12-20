@@ -167,7 +167,7 @@ export async function makeEnv(initial, fetchHandler, opts = {}) {
 
   const wanted = ['updateCitations', 'healPoisonedState', 'ensureStorageSchema', 'maybeReportSnapshot',
                   'restoreBadgeFromStorage', 'shouldSkipBootRefresh', 'ccTick', 'ccLoad', 'ccExclusive', 'ccBoot',
-                  'buildSnapshot'];
+                  'buildSnapshot', 'oaSyncCitingLists', 'oaExclusive'];
   const exported = wanted.filter(n => new RegExp(`function ${n}\\b`).test(SRC));
   // opts.noCrossCheck / opts.noOpenAlex reproduce importScripts failing in the real worker.
   const cc = opts.noCrossCheck ? '' : CC_SRC;

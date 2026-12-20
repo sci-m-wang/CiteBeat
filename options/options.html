@@ -231,6 +231,10 @@
     <div class="hint">距上次成功上报满 N 天后，在下一次刷新时发送。手动发送不受此限制。</div>
   </div>
 
+  <div class="row">
+    <label class="inline"><input id="endpointIncludeCitedBy" type="checkbox"> 在快照中附带每篇论文的施引文献列表</label>
+    <div class="hint">默认关闭。开启后每篇论文会多出 <code>citedBy</code> 列表（标题、年份、链接、出现在哪些来源），快照体积会明显变大。列表只取扩展本地已有的数据，不会为此向 Google Scholar 多发任何请求：“CiteBeat 综合”使用后台校准时存下的施引文献；OpenAlex 来源会在每次刷新后按需补抓少量列表；单独的 Google Scholar / Semantic Scholar 来源没有本地列表。尚未抓全的论文会标记 <code>citedByComplete: false</code>。</div>
+  </div>
 
   <div class="row">
     <div class="button-row">

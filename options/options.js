@@ -13,6 +13,7 @@ const DEFAULTS = {
   endpointUrl: '',
   endpointIntervalDays: 1,
   endpointAuthType: 'none',
+  endpointIncludeCitedBy: false,
   githubOwner: '',
   githubRepo: '',
   githubBranch: 'main',
@@ -71,6 +72,7 @@ async function load() {
   updateCombinedPanelVisibility();
 
   $('endpointEnabled').checked = !!s.endpointEnabled;
+  $('endpointIncludeCitedBy').checked = !!s.endpointIncludeCitedBy;
   await renderCrossCheckStatus();
   const endpointMode = s.endpointMode === 'github' ? 'github' : 'generic';
   document.querySelectorAll('input[name=endpointMode]').forEach(el => {
@@ -165,6 +167,7 @@ function readEndpointForm() {
     endpointUrl: $('endpointUrl').value.trim(),
     endpointIntervalDays: Math.max(1, parseInt($('endpointIntervalDays').value, 10) || 1),
     endpointAuthType: $('endpointAuthType').value === 'bearer' ? 'bearer' : 'none',
+    endpointIncludeCitedBy: $('endpointIncludeCitedBy').checked,
     githubOwner: $('githubOwner').value.trim(),
     githubRepo: $('githubRepo').value.trim(),
     githubBranch: $('githubBranch').value.trim() || 'main',

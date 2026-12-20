@@ -10,6 +10,9 @@
 //     the setting accepts several author ids and/or an ORCID. Each is queried
 //     separately (OpenAlex cannot OR across different filter fields) and the
 //     works are unioned on the OpenAlex work id.
+//   - Citing-work lists are only fetched when the user asks for them in
+//     reports. A list is re-fetched only when the paper's cited_by_count
+//     differs from the count it was fetched at.
 
 var OpenAlex = (function () {
   'use strict';
@@ -18,7 +21,12 @@ var OpenAlex = (function () {
   const SITE = 'https://openalex.org';
   const PER_PAGE = 200;                 // the largest page OpenAlex serves
   const OR_MAX = 50;                    // values per OR-ed filter, well under OpenAlex's limit
+  const TITLE_KEEP = 160;
+  const URL_KEEP = 300;
+  const CACHE_VERSION = 1;
+  const DAY_MS = 24 * 60 * 60 * 1000;
   const WORK_FIELDS = 'id,title,cited_by_count';
+  const CITING_FIELDS = 'id,title,publication_year,doi';
 
   function squash(s) { return String(s).replace(/\s+/g, ' ').trim(); }
 
@@ -108,6 +116,12 @@ var OpenAlex = (function () {
       + `&select=${WORK_FIELDS}&cursor=${encodeURIComponent(cursor || '*')}`, mailto);
   }
 
+  // Newest first, so a list cut off at the page cap keeps the recent citers.
+  function buildCitingUrl(workId, cursor, mailto) {
+    return withMailto(`${API}/works?filter=cites:${workId}&per-page=${PER_PAGE}`
+      + `&select=${CITING_FIELDS}&sort=publication_date:desc&cursor=${encodeURIComponent(cursor || '*')}`, mailto);
+  }
+
   // ---------- responses ----------
   // null for anything that is not a works list, so callers never mistake an
   // error body for "no works".
@@ -127,6 +141,13 @@ var OpenAlex = (function () {
   }
 
   function workUrl(id) { return `${SITE}/${id}`; }
+
+  function doiUrl(doi) {
+    const s = String(doi || '').trim();
+    if (!s) return '';
+    if (/^https?:\/\//i.test(s)) return s;
+    return 'https://doi.org/' + s.replace(/^doi:\s*/i, '');
+  }
 
   // Union one page of works into `papers` (keyed by work id). The same work
   // listed under two author profiles, or under an id and the ORCID, is kept once.
@@ -151,9 +172,107 @@ var OpenAlex = (function () {
     return added;
   }
 
+  function citingItems(results) {
+    const out = [];
+    for (const w of results || []) {
+      const id = shortId(w && w.id);
+      const title = squash((w && (w.title || w.display_name)) || '');
+      if (!id || !title) continue;
+      out.push({
+        id,
+        title: title.slice(0, TITLE_KEEP),
+        year: Number.isFinite(w.publication_year) ? w.publication_year : null,
+        url: (doiUrl(w.doi) || workUrl(id)).slice(0, URL_KEEP)
+      });
+    }
+    return out;
+  }
+
+  // ---------- citing-list cache ----------
+  function newCache(key) {
+    return { version: CACHE_VERSION, key: key || '', papers: {}, reqLog: [], lastError: '', lastRunAt: 0 };
+  }
+
+  function normalizeCache(raw, key) {
+    if (!raw || typeof raw !== 'object' || raw.version !== CACHE_VERSION || raw.key !== key) return newCache(key);
+    const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
+    const papers = {};
+    for (const [id, e] of Object.entries(isObj(raw.papers) ? raw.papers : {})) {
+      if (isObj(e) && Array.isArray(e.items)) papers[id] = e;
+    }
+    return {
+      ...newCache(key),
+      papers,
+      reqLog: Array.isArray(raw.reqLog) ? raw.reqLog.map(Number).filter(t => Number.isFinite(t) && t > 0) : [],
+      lastError: typeof raw.lastError === 'string' ? raw.lastError : '',
+      lastRunAt: Number(raw.lastRunAt) || 0
+    };
+  }
+
+  // Forget works that are no longer in the author's list.
+  function pruneCache(cache, papers) {
+    for (const id of Object.keys(cache.papers)) if (!papers || !papers[id]) delete cache.papers[id];
+  }
+
+  // Papers whose citing list is missing or was fetched at a different count.
+  // Never-fetched papers go first, then small lists, so progress shows early.
+  function planCitingJobs(cache, papers) {
+    const jobs = [];
+    for (const p of Object.values(papers || {})) {
+      const n = p.citations || 0;
+      if (n <= 0) continue;
+      const e = cache.papers[p.id];
+      if (e && e.count === n) continue;
+      jobs.push({ id: p.id, count: n, fresh: !e });
+    }
+    jobs.sort((a, b) => (a.fresh === b.fresh ? a.count - b.count : (a.fresh ? -1 : 1)));
+    return jobs;
+  }
+
+  // `full` is true when paging reached the end of the list rather than the cap.
+  function applyCiting(cache, id, count, items, full, now) {
+    const seen = new Set();
+    const kept = [];
+    for (const it of items || []) {
+      if (!it || !it.id || seen.has(it.id)) continue;
+      seen.add(it.id);
+      kept.push({ t: it.title, y: it.year == null ? null : it.year, u: it.url || '' });
+    }
+    cache.papers[id] = { count: count || 0, at: now || Date.now(), full: !!full, items: kept };
+  }
+
+  // Rolling 24h budget for citing-list requests.
+  function requestsToday(cache, now) {
+    const ts = now || Date.now();
+    return (cache.reqLog || []).filter(t => t > ts - DAY_MS).length;
+  }
+
+  function recordRequest(cache, now) {
+    const ts = now || Date.now();
+    cache.reqLog = [...(cache.reqLog || []).filter(t => t > ts - DAY_MS), ts];
+  }
+
+  // { items, complete } for one paper. Complete means the whole list OpenAlex
+  // serves was fetched at the paper's current count; OpenAlex may serve fewer
+  // citing works than its cited_by_count, so the list can be shorter.
+  function citedByFor(cache, id, citations) {
+    const n = citations || 0;
+    const e = cache && cache.papers ? cache.papers[id] : null;
+    if (!e) return { items: [], complete: n === 0 };
+    const items = e.items.map(it => ({
+      title: it.t,
+      year: Number.isFinite(it.y) ? it.y : null,
+      url: it.u || null,
+      sources: ['openalex']
+    }));
+    return { items, complete: e.count === n && !!e.full };
+  }
+
   return {
     parseAuthorIds, parseOrcid, orcidChecksumOk, validMailto, readConfig, authorKey, profileUrl,
-    worksFilters, buildWorksUrl, parsePage, shortId, mergeWorks,
+    worksFilters, buildWorksUrl, buildCitingUrl, parsePage, shortId, doiUrl, mergeWorks, citingItems,
+    newCache, normalizeCache, pruneCache, planCitingJobs, applyCiting, requestsToday, recordRequest,
+    citedByFor,
     API, PER_PAGE, OR_MAX
   };
 })();

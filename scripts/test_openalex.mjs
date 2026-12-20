@@ -135,6 +135,35 @@ say('Testing: OpenAlex data source\n');
   check('paper url is the OpenAlex work page', papers.W1.url === 'https://openalex.org/W1');
 }
 
+// ---- 1b. citing-list cache helpers ----
+{
+  say('[1b] citing-list cache helpers');
+  const items = OA.citingItems([
+    { id: 'https://openalex.org/W11', title: 'A', publication_year: 2025, doi: '10.1/a' },
+    { id: 'https://openalex.org/W12', title: '', publication_year: 2024 },
+    { id: 'https://openalex.org/W13', title: 'C', publication_year: null }
+  ]);
+  check('untitled citing works dropped; DOI preferred, OpenAlex page otherwise',
+    eq(items.map(i => [i.id, i.url, i.year]), [['W11', 'https://doi.org/10.1/a', 2025], ['W13', 'https://openalex.org/W13', null]]));
+  const cache = OA.newCache('K');
+  OA.applyCiting(cache, 'W1', 2, [...items, items[0]], true, 5);
+  check('a work served twice is kept once', cache.papers.W1.items.length === 2);
+  check('normalizeCache resets on a different author key', Object.keys(OA.normalizeCache(cache, 'OTHER').papers).length === 0
+    && Object.keys(OA.normalizeCache(JSON.parse(JSON.stringify(cache)), 'K').papers).length === 1);
+  const papers = { W1: { id: 'W1', citations: 2 }, W2: { id: 'W2', citations: 9 }, W3: { id: 'W3', citations: 1 }, W4: { id: 'W4', citations: 0 } };
+  cache.papers.W2 = { count: 8, at: 1, full: true, items: [] };
+  check('jobs: never-fetched first (small first), then changed counts; fresh and uncited skipped',
+    eq(OA.planCitingJobs(cache, papers).map(j => j.id), ['W3', 'W2']));
+  OA.pruneCache(cache, { W2: papers.W2 });
+  check('pruneCache forgets works no longer listed', eq(Object.keys(cache.papers), ['W2']));
+  const t0 = Date.now();
+  cache.reqLog = [t0 - 25 * 3600 * 1000, t0 - 1000];
+  OA.recordRequest(cache, t0);
+  check('daily request log rolls off entries older than 24h', OA.requestsToday(cache, t0) === 2 && cache.reqLog.length === 2);
+  check('citedByFor: stale count is incomplete', OA.citedByFor(cache, 'W2', 9).complete === false
+    && OA.citedByFor(cache, 'W2', 8).complete === true && OA.citedByFor(cache, 'W9', 3).complete === false);
+}
+
 // ---- 2. multi-id + ORCID union, cursor paging ----
 let world, env;
 {
@@ -293,6 +322,173 @@ let world, env;
   for (const page of ['popup/popup.html', 'share/share.html', 'options/options.html']) {
     check(`${page} loads openalex.js`, fs.readFileSync(path.join(ROOT, page), 'utf8').includes('../openalex.js'));
   }
+}
+
+// ---- 9. citing-paper lists in snapshots ----
+const citer = (id, title, year, doi) => ({ id: `https://openalex.org/${id}`, title, publication_year: year, doi: doi || null });
+const citingWorld = (over = {}) => makeWorld({
+  citing: {
+    W1: [citer('W9001', 'Newest Citer', 2026, 'https://doi.org/10.1234/c1'), citer('W9002', 'Middle Citer', 2025), citer('W9003', 'Oldest Citer', 2024)],
+    W2: [citer('W9009', 'Citer Of Two', 2025, '10.1234/c9')],
+    W4: [citer('W9001', 'Newest Citer', 2026, 'https://doi.org/10.1234/c1')],
+    W5: []
+  },
+  ...over
+});
+async function settleOa(e) {
+  for (let i = 0; i < 4; i++) {
+    await new Promise(r => setTimeout(r, 20));
+    await e.mod.oaExclusive(async () => {});
+  }
+}
+const paperOf = (snap, id) => snap.papers.find(p => p.id === id);
+
+{
+  say('[9] citedBy is off by default and costs nothing');
+  const w = citingWorld();
+  const e = await makeEnv(oaSettings(), w.handler);
+  await e.mod.updateCitations(); await settleOa(e);
+  const snap = await e.mod.buildSnapshot();
+  check('no citing-list request while the option is off', w.log.citing.length === 0);
+  check('no citedBy fields in the snapshot', snap.papers.every(p => !('citedBy' in p) && !('citedByComplete' in p)));
+  check('no citing-list cache stored', !('openAlexCites' in e.store));
+}
+
+let cw, ce;
+{
+  say('[10] citedBy from OpenAlex citing lists');
+  cw = citingWorld();
+  ce = await makeEnv(oaSettings({ endpointIncludeCitedBy: true, openAlexMailto: MAIL }), cw.handler);
+  const ok = await ce.mod.updateCitations(); await settleOa(ce);
+  check('refresh succeeds', ok === true, ce.store.lastError);
+  const asked = cw.log.citing.map(r => r.filter.slice('cites:'.length));
+  check('lists fetched only for papers with citations (W3 has none), small lists first',
+    eq([...new Set(asked)], ['W5', 'W4', 'W2', 'W1']), JSON.stringify(asked));
+  check('W1 list (3 works, 2 per page) followed next_cursor', eq(cw.log.citing.filter(r => r.filter === 'cites:W1').map(r => r.cursor), ['*', 'c2']));
+  check('citing requests: 200 per page, newest first, minimal fields, mailto',
+    cw.log.citing.every(r => r.params['per-page'] === '200' && r.params.sort === 'publication_date:desc'
+      && r.params.select === 'id,title,publication_year,doi' && r.params.mailto === MAIL));
+  check('only OpenAlex was contacted', ce.fetchLog.every(u => u.startsWith('https://api.openalex.org/')));
+
+  const snap = await ce.mod.buildSnapshot();
+  const p1 = paperOf(snap, 'W1');
+  check('citedBy items carry title, year, url and sources, in the served (newest first) order',
+    eq(p1.citedBy, [
+      { title: 'Newest Citer', year: 2026, url: 'https://doi.org/10.1234/c1', sources: ['openalex'] },
+      { title: 'Middle Citer', year: 2025, url: 'https://openalex.org/W9002', sources: ['openalex'] },
+      { title: 'Oldest Citer', year: 2024, url: 'https://openalex.org/W9003', sources: ['openalex'] }
+    ]), JSON.stringify(p1.citedBy));
+  check('W1 marked complete', p1.citedByComplete === true);
+  check('bare DOI turned into a doi.org link', paperOf(snap, 'W2').citedBy[0].url === 'https://doi.org/10.1234/c9');
+  check('paper with no citations: empty and complete', eq(paperOf(snap, 'W3').citedBy, []) && paperOf(snap, 'W3').citedByComplete === true);
+  check('the other snapshot fields are unchanged', p1.citations === 10 && p1.url === 'https://openalex.org/W1' && snap.schemaVersion === 1);
+}
+
+{
+  say('[11] unchanged counts cost no citing request; a changed count refetches only that paper');
+  cw.reset();
+  await ce.mod.updateCitations(); await settleOa(ce);
+  check('second refresh: zero citing requests', cw.log.citing.length === 0, JSON.stringify(cw.log.citing.map(r => r.filter)));
+  cw.reset();
+  cw.byAuthor.A1 = cw.byAuthor.A1.map(x => x.id.endsWith('W1') ? { ...x, cited_by_count: 11 } : x);
+  cw.citing.W1 = [citer('W9000', 'Brand New Citer', 2026), ...cw.citing.W1];
+  await ce.mod.updateCitations(); await settleOa(ce);
+  check('only W1 refetched', eq([...new Set(cw.log.citing.map(r => r.filter))], ['cites:W1']));
+  const snap = await ce.mod.buildSnapshot();
+  check('W1 now lists 4 works and is complete at count 11',
+    paperOf(snap, 'W1').citedBy.length === 4 && paperOf(snap, 'W1').citedByComplete === true && paperOf(snap, 'W1').citations === 11);
+}
+
+{
+  say('[12] per-refresh cap, page cap and snapshot cap');
+  const works = Array.from({ length: 15 }, (_, i) => work('W' + (100 + i), 'Bulk Paper ' + i, i + 1));
+  const citing = {};
+  for (const x of works) citing[x.id.split('/').pop()] = [citer('W8' + x.id.slice(-3), 'Citer of ' + x.title, 2025)];
+  citing.W114 = Array.from({ length: 13 }, (_, k) => citer('W7' + String(k).padStart(3, '0'), 'Many Citer ' + k, 2025));
+  const w = makeWorld({ byAuthor: { A1: works }, byOrcid: {}, citing });
+  const e = await makeEnv(oaSettings({ endpointIncludeCitedBy: true, openAlexIds: 'A1', openAlexOrcid: '' }), w.handler);
+  await e.mod.updateCitations(); await settleOa(e);
+  const first = new Set(w.log.citing.map(r => r.filter));
+  check('first refresh fetches 10 lists', first.size === 10, String(first.size));
+  let snap = await e.mod.buildSnapshot();
+  const pending = snap.papers.filter(p => p.citedByComplete === false);
+  check('the 5 not yet fetched are empty and marked incomplete', pending.length === 5 && pending.every(p => p.citedBy.length === 0));
+  w.reset();
+  await e.mod.updateCitations(); await settleOa(e);
+  check('next refresh fetches the remaining 5', new Set(w.log.citing.map(r => r.filter)).size === 5);
+  snap = await e.mod.buildSnapshot();
+  const big = paperOf(snap, 'W114');
+  check('a list longer than the page cap keeps 5 pages (newest first) and is incomplete',
+    w.log.citing.filter(r => r.filter === 'cites:W114').length === 5 && big.citedBy.length === 10 && big.citedByComplete === false,
+    JSON.stringify({ n: big.citedBy.length, c: big.citedByComplete }));
+  check('everything else is complete now', snap.papers.filter(p => p.id !== 'W114').every(p => p.citedByComplete === true));
+  w.reset();
+  await e.mod.updateCitations(); await settleOa(e);
+  check('the truncated list is not refetched while its count is unchanged', w.log.citing.length === 0);
+
+  const cache = e.store.openAlexCites;
+  cache.papers.W100.items = Array.from({ length: 1005 }, (_, k) => ({ t: 'T' + k, y: 2025, u: '' }));
+  e.store.openAlexCites = cache;
+  snap = await e.mod.buildSnapshot();
+  check('snapshot keeps at most 1000 citing works per paper and marks the cut',
+    paperOf(snap, 'W100').citedBy.length === 1000 && paperOf(snap, 'W100').citedByComplete === false);
+}
+
+{
+  say('[13] rate limits and the daily budget for citing lists');
+  const w = citingWorld({ mode: (u, isCiting) => (isCiting ? '429' : 'ok') });
+  const e = await makeEnv(oaSettings({ endpointIncludeCitedBy: true }), w.handler);
+  const ok = await e.mod.updateCitations(); await settleOa(e);
+  check('the refresh itself still succeeds', ok === true && e.store.citations === '20');
+  check('a persistent 429 stops after 3 attempts on the first list', w.log.citing.length === 3, String(w.log.citing.length));
+  check('backoff recorded and the reason kept in the cache',
+    e.store.openAlexBackoff.until > Date.now() + 25 * 60 * 1000 && /429/.test(e.store.openAlexCites.lastError));
+  const snap = await e.mod.buildSnapshot();
+  check('snapshot still builds, lists marked incomplete', snap.papers.filter(p => p.citations > 0).every(p => p.citedByComplete === false));
+
+  const w2 = citingWorld();
+  const e2 = await makeEnv({ ...oaSettings({ endpointIncludeCitedBy: true }),
+    openAlexCites: { version: 1, key: `A1,A2|${ORCID}`, papers: {}, reqLog: Array.from({ length: 200 }, () => Date.now() - 1000) } }, w2.handler);
+  await e2.mod.updateCitations(); await settleOa(e2);
+  check('daily cap reached: zero citing requests, reason recorded',
+    w2.log.citing.length === 0 && /上限/.test(e2.store.openAlexCites.lastError), JSON.stringify(e2.store.openAlexCites.lastError));
+}
+
+{
+  say('[14] switching the option on and off');
+  const w = citingWorld();
+  const e = await makeEnv(oaSettings(), w.handler);
+  await e.mod.updateCitations();
+  w.reset();
+  const before = e.store.settings;
+  const after = { ...before, endpointIncludeCitedBy: true };
+  e.store.settings = after;
+  for (const fn of e.listeners.storageChanged) await fn({ settings: { oldValue: before, newValue: after } }, 'local');
+  await settleOa(e);
+  check('turning it on fetches citing lists without refreshing the works list',
+    w.log.citing.length > 0 && w.log.works.length === 0, JSON.stringify({ c: w.log.citing.length, w: w.log.works.length }));
+  check('cache stored', !!e.store.openAlexCites && Object.keys(e.store.openAlexCites.papers).length === 4);
+
+  e.store.settings = { ...after, endpointIncludeCitedBy: false };
+  w.reset();
+  await e.mod.updateCitations(); await settleOa(e);
+  check('turning it off drops the cache at the next refresh and fetches no list',
+    !('openAlexCites' in e.store) && w.log.citing.length === 0);
+}
+
+{
+  say('[15] sources without local lists');
+  const s = {
+    settings: { source: 'semanticscholar', semanticScholarId: '123', endpointIncludeCitedBy: true },
+    citations: '5', metrics: { trackingKey: 'semanticscholar:123' }, lastUpdatedAt: 1,
+    currentPapers: { x: { id: 'x', title: 'Cited', citations: 5, url: 'u' }, y: { id: 'y', title: 'Uncited', citations: 0, url: 'u' } },
+    currentPapersKey: 'semanticscholar:123'
+  };
+  const e = await makeEnv(s, async () => { throw new Error('no network expected'); });
+  const snap = await e.mod.buildSnapshot();
+  check('Semantic Scholar alone: empty lists, incomplete unless uncited',
+    eq(paperOf(snap, 'x').citedBy, []) && paperOf(snap, 'x').citedByComplete === false && paperOf(snap, 'y').citedByComplete === true);
+  check('building the snapshot made no request', e.fetchLog.length === 0);
 }
 
 say(`\n${passed} passed, ${failed} failed`);

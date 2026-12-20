@@ -493,5 +493,51 @@ const gsPage = (blocks, { total = '626', nextStarts = [] } = {}) =>
   check('incremental step passes the url through', step.added[0].url === 'https://gs.example/n2');
 }
 
+// ---- 14. citedByFor: stored citing lists for reports ----
+{
+  say('[14] citedByFor completeness');
+  const t0 = 1_800_000_000_000;
+  const mk = (gsCount, s2Count, extra = {}) => {
+    const st = CC.newState('k');
+    CC.reconcile(st, {
+      p: { title: 'Paired', gs: { id: 'g', citesId: '1', count: gsCount, url: '' }, s2: { id: 's', count: s2Count, url: '' } },
+      g: { title: 'GS Only', gs: { id: 'g2', citesId: '2', count: 7, url: '' }, s2: null },
+      z: { title: 'Uncited', gs: { id: 'g3', citesId: '', count: 0, url: '' }, s2: null },
+      ...extra
+    }, t0);
+    return st;
+  };
+  const st = mk(3, 2);
+  CC.applyList(st, 'p', 'gs', [{ title: 'Work B', year: 2025, url: 'https://gs.example/b' }, { title: 'Work C', year: 2026 }, { title: 'Work D', year: 2024 }], 3, t0);
+  CC.applyList(st, 'p', 's2', [{ title: 'Work A', year: 2023 }, { title: 'Work B', year: 2025, url: 'https://s2.example/b' }], 2, t0);
+  const r = CC.citedByFor(st, 'p', t0);
+  check('union of both lists, newest first, sources per work',
+    eq(r.items.map(i => [i.title, i.year, i.sources.join('+')]),
+      [['Work C', 2026, 'scholar'], ['Work B', 2025, 'scholar+semanticscholar'], ['Work D', 2024, 'scholar'], ['Work A', 2023, 'semanticscholar']]),
+    JSON.stringify(r.items));
+  check('known url kept, unknown url is null', r.items[1].url === 'https://gs.example/b' && r.items[0].url === null);
+  check('fully listed paired paper is complete', r.complete === true);
+  check('single-source paper with citations: no stored list, incomplete', eq(CC.citedByFor(st, 'g', t0), { items: [], complete: false }));
+  check('uncited paper: empty and complete', CC.citedByFor(st, 'z', t0).complete === true);
+  check('unknown paper: incomplete', CC.citedByFor(st, 'nope', t0).complete === false);
+
+  // Scholar grew while S2 has no unique works: counted without a request
+  // (deferred_exact) but the new citing work is not in the list.
+  const st2 = mk(3, 2);
+  CC.applyList(st2, 'p', 'gs', [{ title: 'Work A' }, { title: 'Work B' }, { title: 'Work C' }], 3, t0);
+  CC.applyList(st2, 'p', 's2', [{ title: 'Work A' }, { title: 'Work B' }], 2, t0);
+  st2.targets.p.gs.count = 4;
+  check('deferred Scholar growth leaves the list incomplete', CC.planGsSide(st2.targets.p, st2.papers.p, t0).state === 'deferred_exact'
+    && CC.citedByFor(st2, 'p', t0).complete === false);
+
+  const st3 = mk(1500, 2);
+  CC.applyList(st3, 'p', 'gs', [{ title: 'Work A' }], 1500, t0);
+  CC.applyList(st3, 'p', 's2', [{ title: 'Work A' }, { title: 'Work Z' }], 2, t0);
+  check('past Scholar\'s 1,000-result cap the list is incomplete', CC.citedByFor(st3, 'p', t0).complete === false);
+
+  const st4 = mk(3, 2);
+  check('paired paper not yet listed is incomplete', CC.citedByFor(st4, 'p', t0).complete === false && CC.citedByFor(st4, 'p', t0).items.length === 0);
+}
+
 say(`\n${passed} passed, ${failed} failed`);
 if (failed) { say('Failed:\n  - ' + failures.join('\n  - ')); process.exit(1); }
