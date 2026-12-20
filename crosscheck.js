@@ -29,6 +29,7 @@ var CrossCheck = (function () {
   const SOURCES = ['s2', 'gs'];          // cheap API first, Scholar last
   const KEY_MAX = 100;
   const TITLE_KEEP = 160;
+  const URL_KEEP = 300;
   const PREFIX_MIN = 30;
   const STATE_VERSION = 2;
   const GS_RESULT_CAP = 1000;            // Scholar never serves past the first 1000 hits
@@ -284,7 +285,7 @@ var CrossCheck = (function () {
       items.push({
         title: squash(String(p.title)),
         year: Number.isFinite(p.year) ? p.year : null,
-        url: ''
+        url: p.paperId ? `https://www.semanticscholar.org/paper/${encodeURIComponent(p.paperId)}` : ''
       });
     }
     return { items, next: json && Number.isFinite(json.next) ? json.next : null };
@@ -519,6 +520,7 @@ var CrossCheck = (function () {
       c.s |= bit;
       if (!c.t) c.t = String(it.title).slice(0, TITLE_KEEP);
       if (!c.y && it.year) c.y = it.year;
+      if (!c.u && it.url) c.u = String(it.url).slice(0, URL_KEEP);
     }
     for (const k of Object.keys(e.cites)) if (!e.cites[k].s) delete e.cites[k];
     const meta = { count: count || 0, at: ts, listSize: seen.size };
@@ -548,6 +550,7 @@ var CrossCheck = (function () {
       }
       if (!c.t) c.t = String(it.title).slice(0, TITLE_KEEP);
       if (!c.y && it.year) c.y = it.year;
+      if (!c.u && it.url) c.u = String(it.url).slice(0, URL_KEEP);
     }
     let listSize = 0;
     for (const c of Object.values(e.cites)) if (c && (c.s & bit)) listSize++;
@@ -581,7 +584,7 @@ var CrossCheck = (function () {
         consecutiveKnown = 0;
         if (!seenNew.has(k)) {
           seenNew.add(k);
-          added.push({ title: it.title, year: it.year });
+          added.push({ title: it.title, year: it.year, url: it.url || '' });
           newOnPage++;
         }
       }

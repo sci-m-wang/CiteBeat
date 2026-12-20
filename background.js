@@ -2089,7 +2089,7 @@ async function ccRunGsJob(st, job, budget) {
     if (page.kind === 'results') {
       const seen = new Set(cur.items.map(i => CrossCheck.citeKey(i.title)));
       fresh = page.items.filter(i => !seen.has(CrossCheck.citeKey(i.title)));
-      cur.items.push(...fresh.map(i => ({ title: i.title, year: i.year })));
+      cur.items.push(...fresh.map(i => ({ title: i.title, year: i.year, url: i.url || '' })));
       if (cur.total == null) cur.total = page.total;
     }
     // A page that adds nothing new means the list has ended (or is repeating).

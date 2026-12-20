@@ -469,5 +469,29 @@ const gsPage = (blocks, { total = '626', nextStarts = [] } = {}) =>
     CC.describeStatus(qSt, tq).text);
 }
 
+// ---- 13. citing-work links kept in the ledger ----
+{
+  say('[13] citing-work links');
+  const parsed = CC.parseS2Citations({ data: [{ citingPaper: { paperId: 'abc123', title: 'Linked Work', year: 2025 } },
+                                              { citingPaper: { title: 'No Id Work' } }] });
+  check('S2 citing paper gets its Semantic Scholar page as url',
+    parsed.items[0].url === 'https://www.semanticscholar.org/paper/abc123' && parsed.items[1].url === '');
+
+  const st = CC.newState('k');
+  CC.applyList(st, 'p', 'gs', [{ title: 'Shared Work', url: 'https://gs.example/1' }, { title: 'GS Work', url: '' }], 2, 1);
+  CC.applyList(st, 'p', 's2', [{ title: 'Shared Work', url: 'https://s2.example/1' }, { title: 'S2 Work', url: 'https://s2.example/2' }], 2, 1);
+  const cites = st.papers.p.cites;
+  check('first known url is kept, a later source does not overwrite it', cites[CC.citeKey('Shared Work')].u === 'https://gs.example/1');
+  check('no url means no u field (ledger stays small)', !('u' in cites[CC.citeKey('GS Work')]));
+  check('url from the second source fills its own works', cites[CC.citeKey('S2 Work')].u === 'https://s2.example/2');
+  CC.applyList(st, 'p', 'gs', [{ title: 'Long Url Work', url: 'https://gs.example/' + 'x'.repeat(500) }], 1, 2);
+  check('urls are capped at 300 characters', cites[CC.citeKey('Long Url Work')].u.length === 300);
+
+  CC.mergeIncremental(st, 'p', 'gs', [{ title: 'Fresh Work', year: 2026, url: 'https://gs.example/new' }], 2, 3);
+  check('incremental merge keeps the url too', st.papers.p.cites[CC.citeKey('Fresh Work')].u === 'https://gs.example/new');
+  const step = CC.stepGsIncremental(st.papers.p, [{ title: 'Another New Work', year: 2026, url: 'https://gs.example/n2' }], 1, {});
+  check('incremental step passes the url through', step.added[0].url === 'https://gs.example/n2');
+}
+
 say(`\n${passed} passed, ${failed} failed`);
 if (failed) { say('Failed:\n  - ' + failures.join('\n  - ')); process.exit(1); }
