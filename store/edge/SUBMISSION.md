@@ -51,18 +51,18 @@ CiteBeat · 引用追踪
 
 ### 简短说明（≤ 200 字符）
 ```
-听见你引用的节拍。Chrome / Edge 扩展，支持 Google Scholar、Semantic Scholar 与 CiteBeat 综合去重并集，按论文粒度记录基线，追踪引用增长。
+听见你引用的节拍。Chrome / Edge 扩展，支持 Google Scholar、Semantic Scholar、OpenAlex 与 CiteBeat 综合去重并集，按论文粒度记录基线，追踪引用增长。
 ```
 
 ### 详细说明（Long description）
 ```
 CiteBeat 是一个轻量级浏览器扩展，用于自动追踪你在 Google Scholar、
-Semantic Scholar 以及两者去重并集（CiteBeat 综合）上的论文引用变化。
+Semantic Scholar、OpenAlex 以及 GS 与 S2 去重并集（CiteBeat 综合）上的论文引用变化。
 
 核心功能
 ━━━━━━━━━━━━━━━
 • 徽章实时显示作者总引用数
-• 三数据源可切换：Google Scholar / Semantic Scholar / CiteBeat 综合（GS ∪ S2 逐篇去重并集）
+• 四数据源可切换：Google Scholar / Semantic Scholar / OpenAlex（可合并多个作者条目与 ORCID）/ CiteBeat 综合（GS ∪ S2 逐篇去重并集）
 • 自动识别 GS 多版本合并与 S2 同名版本，避免改名论文重复计数
 • 低请求增量校准：按时间倒序（scisbd=1）早停、单源跳过、无 S2 独有项数学短路、人类浏览节奏配额（每小时 ≤ 8 / 每天 ≤ 30）与一键暂停
 • 按论文粒度记录引用基线，本周期新增与减少一目了然
@@ -78,7 +78,7 @@ Semantic Scholar 以及两者去重并集（CiteBeat 综合）上的论文引用
 隐私与许可
 ━━━━━━━━━━━━━━━
 • 默认所有数据本地存储（浏览器 storage），不上传任何服务器
-• 默认仅访问 scholar.google.com 和 api.semanticscholar.org
+• 仅访问所选来源对应的 scholar.google.com、api.semanticscholar.org 或 api.openalex.org
 • 可选功能：可把引用快照发送到你自己填写的节点地址，默认关闭，需逐域名授权
 • 不收集任何用户识别信息
 • 开源协议，源码公开于 GitHub
@@ -120,6 +120,7 @@ Edge 条目后台有"权限使用说明"（justification）文本框，逐项填
 | `scripting` | 仅作用于 `https://scholar.google.com/*`：由于 MV3 后台跨站 `fetch` 会剥离 `SameSite=Lax` 会话 cookie，使用“CiteBeat 综合”时会在后台静默打开 Scholar 静态说明页执行同源请求后立即关闭；扩展不读取、不存储、不转发任何 cookie |
 | Host: `https://scholar.google.com/*` | 抓取用户 Google Scholar 作者主页及（选择“CiteBeat 综合”时）本人论文的公开引文与多版本详情页 |
 | Host: `https://api.semanticscholar.org/*` | 调用 Semantic Scholar 官方公开 Graph API |
+| Host: `https://api.openalex.org/*` | 仅在选择 OpenAlex 来源时调用 OpenAlex 公开 API，读取用户所填作者 ID / ORCID 的作品与引用数，以及（用户开启时）施引文献列表；请求不携带 cookie |
 | Optional host: `https://*/*`, `http://*/*` | 可选功能：把用户本人的引用快照同步到**用户自己配置**的位置 —— 自填的节点地址，或用户自己的 GitHub 仓库（`api.github.com`，用于 GitHub Pages 主页）。默认关闭；地址无法预知，故声明为通配。实际访问范围由浏览器在运行时逐域名向用户请求授权，用户不授权则不会发送。 |
 
 > 通配 optional host 是本条目审核的关注点，请在"Notes to certification team"中一并说明（见第 9 节）。

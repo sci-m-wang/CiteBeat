@@ -25,12 +25,13 @@
   </a>
 </p>
 
-一个极简的浏览器扩展，定时获取你的 Google Scholar / Semantic Scholar 总引用数，并一键查看本周期内引用有增长的论文。
+一个极简的浏览器扩展，定时获取你的 Google Scholar / Semantic Scholar / OpenAlex 总引用数，并一键查看本周期内引用有增长的论文。
 
 ## 功能
 
 - 🔄 **定时抓取**：后台按设定间隔（默认 30 分钟）自动刷新引用数据
-- 🔁 **三数据源可切换**：支持 Google Scholar、Semantic Scholar，以及架在两者之上的 **CiteBeat 综合（GS ∪ S2 去重）**
+- 🔁 **四数据源可切换**：支持 Google Scholar、Semantic Scholar、OpenAlex，以及架在 Google Scholar 与 Semantic Scholar 之上的 **CiteBeat 综合（GS ∪ S2 去重）**
+- 🧩 **OpenAlex 多条目合并**：同一个人在 OpenAlex 上常被拆成几个作者条目，可同时填写多个作者 ID 和 / 或 ORCID，作品按 OpenAlex 作品 ID 去重合并
 - 🔢 **徽章显示总引用**：工具栏图标直接显示最新总引用数（自动简写为 `12.3k`）
 - 📈 **本周期新增引用**：点击图标可查看当前统计周期内引用数发生增长的论文列表（每篇论文 `+N` 引用），按增量降序排列
 - 🕹 **手动开始新周期**：随时可把当前状态设为新统计周期的起点，重新开始统计
@@ -39,7 +40,7 @@
 - 📊 **引用趋势图**：弹窗内展示当前作者最近的总引用变化趋势
 - 🖼 **一键分享图**：生成 1200×630 PNG，展示引用增长、趋势、Top 论文和 CiteBeat 项目入口
 - 💽 **手动备份/恢复**：设置页可导出和导入本地数据备份，方便开发调试或迁移前保存历史
-- 🔗 **可选主页上报**：把引用快照发送到你自己的节点，或直接提交到 GitHub Pages 仓库（默认关闭）
+- 🔗 **可选主页上报**：把引用快照发送到你自己的节点，或直接提交到 GitHub Pages 仓库（默认关闭）；可选附带每篇论文的施引文献列表（默认关闭）
 - 🔀 **CiteBeat 综合聚合层**：按论文逐篇去重合并 Google Scholar 与 Semantic Scholar 的施引文献，并采用按时间倒序增量翻页、单源跳过与数学短路大幅减少对 Google Scholar 的请求
 - 💾 **数据仅本地存储**：默认所有数据保存在浏览器本地 `chrome.storage.local`，不会上传到任何服务器
 
@@ -67,10 +68,11 @@ _（待上架后补充链接）_
 ## 使用
 
 1. 点击扩展图标或右键 → "选项"，打开设置页
-2. 选择数据来源（Google Scholar、Semantic Scholar 或 CiteBeat 综合）
+2. 选择数据来源（Google Scholar、Semantic Scholar、OpenAlex 或 CiteBeat 综合）
 3. 填入对应的作者 ID：
    - **Google Scholar user id**：个人主页 URL `scholar.google.com/citations?user=XXX` 中的 `user=` 参数
    - **Semantic Scholar author id**：作者页 URL `semanticscholar.org/author/NAME/ID` 末尾的数字 ID
+   - **OpenAlex author id**：作者页 URL `openalex.org/authors/A…` 末尾的 `A…`，可用逗号分隔填写多个；也可以（或同时）填写 **ORCID**。另有一个可选的 OpenAlex 联系邮箱，留空则不发送
 4. （可选）调整刷新间隔和统计周期
 5. 保存后会自动开始抓取。点击工具栏图标查看弹窗
 
@@ -166,6 +168,32 @@ document.querySelector('#hindex').textContent = snap.metrics.hIndex;
 }
 ```
 
+- `source.provider` 取值为 `scholar`、`semanticscholar`、`openalex` 或 `combined`。`openalex` 时另有 `source.authorIds`：`{ "openalex": ["A…", "A…"], "orcid": "0000-…" | null }`；联系邮箱不会出现在快照里。
+- `papers` 按引用数降序，最多 200 篇。
+
+#### 可选：施引文献列表（`citedBy`）
+
+在设置页勾选「在快照中附带每篇论文的施引文献列表」后（默认关闭，开启后快照体积会明显变大），`papers` 中每篇论文多出两个字段：
+
+```json
+{
+  "id": "xxx", "title": "论文标题", "citations": 42, "delta": 2, "url": "https://...",
+  "citedBy": [
+    { "title": "施引文献标题", "year": 2026, "url": "https://doi.org/...", "sources": ["scholar", "semanticscholar"] },
+    { "title": "另一篇施引文献", "year": null, "url": null, "sources": ["semanticscholar"] }
+  ],
+  "citedByComplete": true
+}
+```
+
+- `citedBy`：按年份从新到旧，每篇最多 1000 条；`year`、`url` 未知时为 `null`；`sources` 表示这条施引文献在哪些来源中出现（`scholar` / `semanticscholar` / `openalex`）。
+- `citedByComplete`：只有当这篇论文计入的每个来源都已在本地存有当前引用数下的完整列表时才为 `true`。还在后台校准、Google Scholar 新增引用尚未核对、超过 Google Scholar 1000 条上限、或列表被截到 1000 条时为 `false`。来源列出的施引文献可能少于它统计的引用数，所以即使为 `true`，`citedBy` 的条数也可能小于 `citations`。
+- 列表只取扩展本地已有的数据，**生成快照不会发出任何请求，也不会为此多请求 Google Scholar**：
+  - **CiteBeat 综合**：使用后台去重校准时已存下的施引文献（双源论文），单源论文没有本地列表；
+  - **OpenAlex**：开启该选项后，每次刷新成功后按需抓取施引列表（见下方 OpenAlex 一节）；
+  - **单独的 Google Scholar / Semantic Scholar**：没有本地列表，`citedBy` 为空、`citedByComplete` 为 `false`（零引用论文为 `true`）。
+- 这是附加字段，`schemaVersion` 仍为 `1`；未开启时快照与之前完全相同。读取方应把缺少这两个字段视为"未提供"。
+
 超时 15 秒，失败最多重试 3 次（仅对超时、429 和 5xx 重试）。
 
 ### 隐私边界
@@ -174,6 +202,17 @@ document.querySelector('#hindex').textContent = snap.metrics.hIndex;
 - `optional_host_permissions` 声明为通配形式，因为无法预知你的域名；实际授权由浏览器逐域名弹窗确认
 - Bearer Token 和 GitHub Token 各自单独存储，**都不会写入导出的备份文件**
 - 可随时关闭上报、清除 Token，或在浏览器扩展设置里撤销域名授权
+
+## OpenAlex 数据源
+
+[OpenAlex](https://openalex.org) 是免费、无需注册的开放学术数据库 API。选择 **OpenAlex** 来源后：
+
+- **多个作者条目 + ORCID 合并**：OpenAlex 经常把同一个人拆成多个作者条目。设置页可用逗号分隔填写多个作者 ID（如 `A5000000001, A5000000002`），也可以填写 ORCID，或两者都填。多个作者 ID 合并为一次查询（`filter=author.id:A1|A2`），ORCID 单独查询一次（OpenAlex 不支持跨字段"或"），结果按 OpenAlex 作品 ID 去重，同一篇作品只计一次。总引用为各作品 `cited_by_count` 之和，h-index 与 i10-index 在本地计算。
+- **请求方式**：逐个顺序请求，间隔 1 秒，每页 200 条并按 `cursor` 翻页，只请求需要的字段，不携带 cookie。遇到 429 或 5xx 会重试两次（2 秒、4 秒，或服务器给出的较短 `Retry-After`）；429 持续或 `Retry-After` 很长时，整个 OpenAlex 来源退避至少 30 分钟，期间刷新不发请求并保留上次数据。
+- **可选联系邮箱**：填写后会作为 `mailto=` 参数随 OpenAlex 请求发送（OpenAlex 对 API 调用方的建议做法），默认留空、不发送，也不会写进上报快照。
+- **施引文献列表（仅在开启上报的 `citedBy` 选项时）**：每次刷新成功后，对引用数有变化或从未抓过的论文请求 `filter=cites:W…`（按发表日期从新到旧）。每次刷新最多补 10 篇、每篇最多 5 页（1000 条），滚动 24 小时内最多 200 次请求，与上面的 429 退避共用。列表只在该选项开启期间保存在本地，关闭后在下一次刷新时删除，也不进入导出的备份。
+- **说明**：OpenAlex 目前对未携带 API key 的请求按 IP 共享每日免费额度，上面的分页与配额就是为此设置的。OpenAlex 自身有时会把同一篇论文的预印本与正式版收录为两条作品，CiteBeat 不做合并，按两篇分别计数；OpenAlex 的施引列表条数也可能略少于它的 `cited_by_count`。
+- OpenAlex 目前是独立来源，**不参与 CiteBeat 综合（GS ∪ S2）的去重**。
 
 ## CiteBeat 综合来源（GS ∪ S2 去重）
 
@@ -231,9 +270,10 @@ Semantic Scholar 是官方公开 JSON API，而 Google Scholar 对高频请求�
 | `scripting` | 仅用于 `https://scholar.google.com/*` 同源上下文发请求（解决 Chrome MV3 后台 `fetch` 剥离 `SameSite=Lax` 会话 cookie 导致验证状态不共享的问题），扩展不读取任何 cookie |
 | `https://scholar.google.com/*` | 抓取本人公开的 Google Scholar 个人页 |
 | `https://api.semanticscholar.org/*` | 调用 Semantic Scholar 官方 Graph API |
+| `https://api.openalex.org/*` | 调用 OpenAlex 公开 API（仅在选择 OpenAlex 来源时） |
 | `optional_host_permissions` | 仅在启用上报并授权后，向你自填的节点地址发送快照 |
 
-扩展不会读取其他任何页面，不会与第三方服务器通信，也不会收集任何用户识别信息。对 Google Scholar 的请求会像你自己访问时一样，由浏览器附带该站点已有的 cookie（扩展读取不到它们）；Semantic Scholar 与上报请求不携带 cookie。
+扩展不会读取其他任何页面，不会与第三方服务器通信，也不会收集任何用户识别信息。对 Google Scholar 的请求会像你自己访问时一样，由浏览器附带该站点已有的 cookie（扩展读取不到它们）；Semantic Scholar、OpenAlex 与上报请求不携带 cookie。
 唯一的对外发送是你主动配置并授权的上报节点。详见 [PRIVACY.md](PRIVACY.md)。
 
 ## 截图
@@ -246,6 +286,7 @@ Semantic Scholar 是官方公开 JSON API，而 Google Scholar 对高频请求�
 - Google Scholar 在高频抓取下可能会触发临时验证码，建议刷新间隔 ≥ 15 分钟。被限流时扩展会保留上次的数据并在弹窗里提示，不会把总引用清零
 - Semantic Scholar 作者页与 API 口径偶有差异，已自动取二者较大值
 - Google Scholar 论文列表通过分页抓取；若页面结构变化或被临时限制访问，论文级增长可能暂时无法完整归因
+- OpenAlex 的作者条目可能拆分或混入他人作品，请在 openalex.org 上核对所填作者 ID；同一论文的多个 OpenAlex 作品记录不会自动合并
 
 ## 参与贡献
 

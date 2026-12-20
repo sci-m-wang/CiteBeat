@@ -45,18 +45,19 @@ CiteBeat · Citation Tracker
 
 ### Summary / 简短说明（≤ 132 字符）
 ```
-Track paper citations via Google Scholar, Semantic Scholar, or CiteBeat Combined (deduplicated union), with per-paper baselines.
+Track citations via Google Scholar, Semantic Scholar, OpenAlex, or CiteBeat Combined (deduplicated union), with per-paper baselines.
 ```
 
 ### Detailed description
 ```
 CiteBeat tracks how your academic papers accumulate citations over time,
-using Google Scholar, Semantic Scholar, or CiteBeat Combined (a deduplicated
-union layered across both sources).
+using Google Scholar, Semantic Scholar, OpenAlex, or CiteBeat Combined (a
+deduplicated union layered across Google Scholar and Semantic Scholar).
 
 WHAT IT DOES
-• Three selectable data sources: Google Scholar, Semantic Scholar, and
-  CiteBeat Combined (per-paper deduplicated GS ∪ S2 union with automatic
+• Four selectable data sources: Google Scholar, Semantic Scholar, OpenAlex
+  (several author profiles and/or an ORCID merged into one), and CiteBeat
+  Combined (per-paper deduplicated GS ∪ S2 union with automatic
   merged-version detection and low-request date-sorted incremental sync)
 • Shows your total citation count on the toolbar badge
 • Records a per-paper baseline so you can see exactly which papers gained
@@ -102,9 +103,9 @@ Privacy policy: https://sci-m-wang.github.io/CiteBeat/privacy/
 ### Single purpose（单一用途）
 ```
 CiteBeat tracks and displays the citation metrics of the user's own
-academic publications, retrieved from public Google Scholar or Semantic
-Scholar profiles, and optionally republishes those same metrics to a
-destination the user configures.
+academic publications, retrieved from public Google Scholar, Semantic
+Scholar or OpenAlex records, and optionally republishes those same metrics
+to a destination the user configures.
 ```
 
 ### 权限说明（逐条填）
@@ -157,6 +158,17 @@ Calls the official public Semantic Scholar Graph API for the author ID the
 user entered, to read citation counts and paper metadata and, when using
 "CiteBeat Combined", the list of works citing each of the user's paired
 papers (credentials: 'omit').
+```
+
+**Host: `https://api.openalex.org/*`**
+```
+Calls the free public OpenAlex API, only when the user selects the OpenAlex
+source, to read the works and citation counts of the OpenAlex author IDs
+and/or ORCID the user entered and, when the user opts in to citing-paper
+lists in reports, the works citing each of those papers. Requests are
+sequential, paced, and carry no cookies (credentials: 'omit'). An optional
+contact email entered by the user is sent to OpenAlex as its mailto=
+parameter; it is empty by default.
 ```
 
 **Optional hosts: `https://*/*`, `http://*/*`** ← 审核重点
