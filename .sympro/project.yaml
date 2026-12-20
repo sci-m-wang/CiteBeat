@@ -19,10 +19,19 @@ participants:
         - Inceptor
         - Maintainer
         - Reviewer
+    - id: enderfga
+      name: Enderfga
+      roles:
+        - Contributor
   agents:
     - id: lumen
       name: Lumen
       handle: lumen-coder
+      roles:
+        - Agent Contributor
+        - Drafter
+    - id: claude
+      name: Claude (Claude Code)
       roles:
         - Agent Contributor
         - Drafter
