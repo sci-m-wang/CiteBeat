@@ -71,6 +71,7 @@
     <div class="radio-group wrap">
       <label><input type="radio" name="source" value="scholar"> Google Scholar</label>
       <label><input type="radio" name="source" value="semanticscholar"> Semantic Scholar</label>
+      <label><input type="radio" name="source" value="openalex"> OpenAlex</label>
       <label><input type="radio" name="source" value="combined"> CiteBeat 综合（GS ∪ S2 去重）</label>
     </div>
     <div class="hint">“CiteBeat 综合”架在两个来源之上，按论文逐篇去重合并施引文献，得到更全面的综合引用数；需要同时填写下面两个作者 ID。</div>
@@ -86,6 +87,24 @@
     <label for="semanticScholarId">Semantic Scholar author id</label>
     <input id="semanticScholarId" type="text" placeholder="例如 2117567493">
     <div class="hint">从 <code>semanticscholar.org/author/NAME/ID</code> 链接末尾的数字 ID 获取。</div>
+  </div>
+
+  <div class="row">
+    <label for="openAlexIds">OpenAlex author id（可填多个）</label>
+    <input id="openAlexIds" type="text" placeholder="例如 A5000000001, A5000000002">
+    <div class="hint">从 <code>openalex.org/authors/A…</code> 链接末尾获取。同一个人在 OpenAlex 上常被拆成几个作者条目，可用逗号分隔填写多个，作品按 OpenAlex 作品 ID 去重合并。</div>
+  </div>
+
+  <div class="row">
+    <label for="openAlexOrcid">ORCID（可选，仅 OpenAlex 使用）</label>
+    <input id="openAlexOrcid" type="text" placeholder="例如 0000-0002-1825-0097">
+    <div class="hint">填写后会额外查询该 ORCID 名下的作品，与上面的作者 ID 合并去重；也可以只填 ORCID。</div>
+  </div>
+
+  <div class="row">
+    <label for="openAlexMailto">OpenAlex 联系邮箱（可选）</label>
+    <input id="openAlexMailto" type="text" placeholder="example@example.com" autocomplete="off">
+    <div class="hint">留空则不发送。填写后会作为 <code>mailto=</code> 参数随 OpenAlex 请求发送，这是 OpenAlex 对 API 调用方的建议做法；不会发送到其他任何地方。</div>
   </div>
 
   <div id="combinedPanel" class="panel hidden">
@@ -213,6 +232,11 @@
   </div>
 
   <div class="row">
+    <label class="inline"><input id="endpointIncludeCitedBy" type="checkbox"> 在快照中附带每篇论文的施引文献列表</label>
+    <div class="hint">默认关闭。开启后每篇论文会多出 <code>citedBy</code> 列表（标题、年份、链接、出现在哪些来源），快照体积会明显变大。列表只取扩展本地已有的数据，不会为此向 Google Scholar 多发任何请求：“CiteBeat 综合”使用后台校准时存下的施引文献；OpenAlex 来源会在每次刷新后按需补抓少量列表；单独的 Google Scholar / Semantic Scholar 来源没有本地列表。尚未抓全的论文会标记 <code>citedByComplete: false</code>。</div>
+  </div>
+
+  <div class="row">
     <div class="button-row">
       <button id="testEndpoint" type="button" class="secondary">测试</button>
       <button id="sendNow" type="button" class="secondary">立即发送</button>
@@ -244,6 +268,7 @@
   </div>
 
   <script src="../crosscheck.js"></script>
+  <script src="../openalex.js"></script>
   <script src="options.js"></script>
 </body>
 </html>

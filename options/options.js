@@ -2,6 +2,9 @@ const DEFAULTS = {
   source: 'scholar',
   scholarId: '',
   semanticScholarId: '',
+  openAlexIds: '',
+  openAlexOrcid: '',
+  openAlexMailto: '',
   periodMinutes: 30,
   baselineMode: 'manual',
   baselineIntervalDays: 10,
@@ -10,6 +13,7 @@ const DEFAULTS = {
   endpointUrl: '',
   endpointIntervalDays: 1,
   endpointAuthType: 'none',
+  endpointIncludeCitedBy: false,
   githubOwner: '',
   githubRepo: '',
   githubBranch: 'main',
@@ -18,6 +22,7 @@ const DEFAULTS = {
 };
 
 const GITHUB_ORIGIN_PATTERN = 'https://api.github.com/*';
+const SOURCES = ['scholar', 'semanticscholar', 'openalex', 'combined'];
 
 const BACKUP_VERSION = 1;
 const STORAGE_SCHEMA_VERSION = 2;
@@ -47,7 +52,7 @@ async function load() {
   const baselineMode = ['manual', 'weekly', 'monthly', 'interval'].includes(s.baselineMode)
     ? s.baselineMode
     : 'manual';
-  const source = ['scholar', 'semanticscholar', 'combined'].includes(s.source)
+  const source = SOURCES.includes(s.source)
     ? s.source
     : 'scholar';
   document.querySelectorAll('input[name=source]').forEach(el => {
@@ -55,6 +60,9 @@ async function load() {
   });
   $('scholarId').value = s.scholarId || '';
   $('semanticScholarId').value = s.semanticScholarId || '';
+  $('openAlexIds').value = String(s.openAlexIds || '').split(',').filter(Boolean).join(', ');
+  $('openAlexOrcid').value = s.openAlexOrcid || '';
+  $('openAlexMailto').value = s.openAlexMailto || '';
   $('periodMinutes').value = s.periodMinutes || 30;
   document.querySelectorAll('input[name=baselineMode]').forEach(el => {
     el.checked = (el.value === baselineMode);
@@ -64,6 +72,7 @@ async function load() {
   updateCombinedPanelVisibility();
 
   $('endpointEnabled').checked = !!s.endpointEnabled;
+  $('endpointIncludeCitedBy').checked = !!s.endpointIncludeCitedBy;
   await renderCrossCheckStatus();
   const endpointMode = s.endpointMode === 'github' ? 'github' : 'generic';
   document.querySelectorAll('input[name=endpointMode]').forEach(el => {
@@ -87,7 +96,7 @@ async function load() {
   await renderEndpointStatus();
 
   // Show welcome banner if nothing configured yet.
-  if (!s.scholarId && !s.semanticScholarId) {
+  if (!s.scholarId && !s.semanticScholarId && !s.openAlexIds && !s.openAlexOrcid) {
     $('welcome').classList.add('show');
   }
 }
@@ -158,6 +167,7 @@ function readEndpointForm() {
     endpointUrl: $('endpointUrl').value.trim(),
     endpointIntervalDays: Math.max(1, parseInt($('endpointIntervalDays').value, 10) || 1),
     endpointAuthType: $('endpointAuthType').value === 'bearer' ? 'bearer' : 'none',
+    endpointIncludeCitedBy: $('endpointIncludeCitedBy').checked,
     githubOwner: $('githubOwner').value.trim(),
     githubRepo: $('githubRepo').value.trim(),
     githubBranch: $('githubBranch').value.trim() || 'main',
@@ -295,7 +305,7 @@ function validateBackupSettings(settings) {
     throw new Error('备份中的设置格式不正确');
   }
   const source = settings.source || DEFAULTS.source;
-  if (!['scholar', 'semanticscholar', 'combined'].includes(source)) {
+  if (!SOURCES.includes(source)) {
     throw new Error('备份中的数据来源不受支持');
   }
   const baselineMode = settings.baselineMode || DEFAULTS.baselineMode;
@@ -386,6 +396,30 @@ async function importBackupFile(file) {
   setStatus(`已导入备份（${historyCount} 条历史）`);
 }
 
+// Validate and normalise the OpenAlex fields. The ids are saved sorted and
+// comma-joined, which is the exact form the tracking key uses.
+function readOpenAlexForm() {
+  const rawIds = $('openAlexIds').value.trim();
+  const rawOrcid = $('openAlexOrcid').value.trim();
+  const mailto = $('openAlexMailto').value.trim();
+  let openAlexIds = '';
+  let openAlexOrcid = '';
+  if (typeof OpenAlex === 'undefined') {
+    if (rawIds || rawOrcid) throw new Error('OpenAlex 模块未能加载');
+  } else {
+    const parsed = OpenAlex.parseAuthorIds(rawIds);
+    if (parsed.invalid.length) throw new Error(`无法识别的 OpenAlex author id：${parsed.invalid.slice(0, 3).join('、')}（应形如 A5000000001）`);
+    openAlexIds = parsed.ids.join(',');
+    const orcid = OpenAlex.parseOrcid(rawOrcid);
+    if (orcid.invalid) throw new Error('ORCID 格式或校验位不正确（应形如 0000-0002-1825-0097）');
+    openAlexOrcid = orcid.orcid;
+    if (mailto && !OpenAlex.validMailto(mailto)) throw new Error('OpenAlex 联系邮箱格式不正确');
+  }
+  $('openAlexIds').value = openAlexIds.split(',').filter(Boolean).join(', ');
+  $('openAlexOrcid').value = openAlexOrcid;
+  return { openAlexIds, openAlexOrcid, openAlexMailto: mailto };
+}
+
 function updateCombinedPanelVisibility() {
   const source = document.querySelector('input[name=source]:checked')?.value || 'scholar';
   $('combinedPanel').classList.toggle('hidden', source !== 'combined');
@@ -406,6 +440,13 @@ $('save').addEventListener('click', async () => {
   const source = document.querySelector('input[name=source]:checked')?.value || 'scholar';
   const scholarId = $('scholarId').value.trim();
   const semanticScholarId = $('semanticScholarId').value.trim();
+  let openAlex;
+  try {
+    openAlex = readOpenAlexForm();
+  } catch (e) {
+    setStatus(String(e && e.message || e), true); return;
+  }
+  const { openAlexIds, openAlexOrcid, openAlexMailto } = openAlex;
   const periodMinutes = Math.max(1, parseInt($('periodMinutes').value, 10) || 30);
   const baselineMode = document.querySelector('input[name=baselineMode]:checked')?.value || 'manual';
   const baselineIntervalDays = Math.max(1, parseInt($('baselineIntervalDays').value, 10) || 10);
@@ -418,6 +459,9 @@ $('save').addEventListener('click', async () => {
   }
   if (source === 'combined' && (!scholarId || !semanticScholarId)) {
     setStatus('选择“CiteBeat 综合”需要同时填写两个作者 ID', true); return;
+  }
+  if (source === 'openalex' && !openAlexIds && !openAlexOrcid) {
+    setStatus('请填写 OpenAlex author id 或 ORCID', true); return;
   }
 
   let endpointValues;
@@ -439,13 +483,18 @@ $('save').addEventListener('click', async () => {
   const sourceChanged = !previous
     || previous.source !== source
     || previous.scholarId !== scholarId
-    || previous.semanticScholarId !== semanticScholarId;
+    || previous.semanticScholarId !== semanticScholarId
+    || previous.openAlexIds !== openAlexIds
+    || previous.openAlexOrcid !== openAlexOrcid;
 
   const patch = {
     settings: {
       source,
       scholarId,
       semanticScholarId,
+      openAlexIds,
+      openAlexOrcid,
+      openAlexMailto,
       periodMinutes,
       baselineMode,
       baselineIntervalDays,

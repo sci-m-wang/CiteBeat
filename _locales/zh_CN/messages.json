@@ -4,7 +4,7 @@
     "description": "Extension display name."
   },
   "extDesc": {
-    "message": "听见你引用的节拍。支持 Google Scholar、Semantic Scholar 与 CiteBeat 综合去重并集，按论文粒度追踪引用增长。",
+    "message": "听见你引用的节拍。支持 Google Scholar、Semantic Scholar、OpenAlex 与 CiteBeat 综合去重，按论文追踪引用增长。",
     "description": "Extension short description shown in store and browser."
   },
   "actionTitle": {

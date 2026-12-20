@@ -62,6 +62,7 @@
 
   function getSource(settings) {
     if (settings?.source === 'semanticscholar') return 'semanticscholar';
+    if (settings?.source === 'openalex') return 'openalex';
     if (settings?.source === 'combined') return 'combined';
     return 'scholar';
   }
@@ -69,6 +70,7 @@
   function sourceLabel(settings) {
     const src = getSource(settings);
     if (src === 'semanticscholar') return 'Semantic Scholar';
+    if (src === 'openalex') return 'OpenAlex';
     if (src === 'combined') return 'CiteBeat Combined';
     return 'Google Scholar';
   }
@@ -76,6 +78,11 @@
   function getActiveAuthorId(settings) {
     const src = getSource(settings);
     if (src === 'semanticscholar') return settings.semanticScholarId || '';
+    if (src === 'openalex') {
+      // Same key as the worker; see openAlexKey() in popup.js.
+      if (typeof OpenAlex !== 'undefined') return OpenAlex.authorKey(settings);
+      return [settings.openAlexIds, settings.openAlexOrcid].map(v => String(v || '').trim()).filter(Boolean).join('|');
+    }
     if (src === 'combined') {
       return (settings.scholarId && settings.semanticScholarId)
         ? `${settings.scholarId}|${settings.semanticScholarId}`

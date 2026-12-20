@@ -1,0 +1,93 @@
+id: record-0017
+timestamp: 2026-12-20T15:45:01Z
+summary: >-
+  Adds OpenAlex as a standalone data source and optional citing-paper lists
+  in the reported citation.snapshot. OpenAlex accepts several author ids
+  (comma separated) and/or an ORCID, because one researcher is often split
+  across several OpenAlex author profiles: the ids are sent as one OR filter,
+  the ORCID as a second query, and works are unioned on the OpenAlex work id.
+  Requests are sequential with a 1s gap, page with cursors, retry a 429 or
+  5xx twice and then back the source off for at least 30 minutes, and never
+  carry cookies; an optional contact email is sent as mailto= only when the
+  user fills it in and never enters the snapshot. Pure logic lives in a new
+  openalex.js loaded like crosscheck.js. A new reporting option (off by
+  default) adds citedBy (title, year, url, sources) and citedByComplete to
+  each reported paper, built only from data held locally: the combined
+  layer's existing per-paper ledger (which now also keeps the citing work's
+  link when the page or API already provides one) or an OpenAlex citing-list
+  cache filled after refreshes (only changed papers, 10 per refresh, 5 pages
+  per paper, 200 requests per day). No Scholar request is added. schemaVersion
+  stays 1 because the fields are additive. OpenAlex is not part of the
+  combined GS and S2 dedup layer.
+participation_mode:
+  - implementation
+  - feature
+  - testing
+  - documentation
+participation_intensity: substantial
+autonomy_mode: human-directed
+artifacts:
+  - openalex.js
+  - background.js
+  - crosscheck.js
+  - manifest.json
+  - pack.sh
+  - pack.ps1
+  - options/options.html
+  - options/options.js
+  - popup/popup.html
+  - popup/popup.js
+  - share/share.html
+  - share/share.js
+  - scripts/lib/harness.mjs
+  - scripts/test_openalex.mjs
+  - scripts/test_crosscheck.mjs
+  - scripts/test_crosscheck_flow.mjs
+  - _locales/en/messages.json
+  - _locales/zh_CN/messages.json
+  - README.md
+  - PRIVACY.md
+  - store/chrome/SUBMISSION.md
+  - store/edge/SUBMISSION.md
+  - .sympro/project.yaml
+  - .sympro/records/017-openalex-citing-lists.yaml
+participants:
+  originators:
+    - enderfga
+  reviewers: []
+  stewards:
+    - wangm
+  humans:
+    - enderfga
+  agents:
+    - claude
+provenance:
+  prompt_mode: summary
+  prompt_summary: >-
+    A contributor asked for two features in the project's existing style and
+    request discipline: per-paper citing-paper lists in the reported snapshot,
+    built only from data the extension already holds, gated behind a default-off
+    option and marked per paper when incomplete; and OpenAlex as a data source
+    accepting several author ids and/or an ORCID with an optional, empty by
+    default contact email, sequential paced requests and 429 backoff, with
+    offline tests and documentation. Integration into the combined layer was
+    left optional. The code, tests and documentation were written by the agent
+    under the contributor's direction; nothing was pushed.
+validation:
+  review_status: pending
+  validation_mode:
+    - automated_checks
+    - mutation_testing
+    - live_api_probe
+  checks:
+    - node scripts/test_background.mjs (38 passed, unchanged)
+    - node scripts/test_crosscheck.mjs (121 passed; +7 citing-work links, +9 citedByFor completeness)
+    - node scripts/test_crosscheck_flow.mjs (100 passed; +2 packaging parity for openalex.js, +8 combined-mode citedBy with identical Scholar/S2 request counts with the option on and off)
+    - node scripts/test_openalex.mjs (103 passed, offline fixtures; parsing, multi-id + ORCID union and dedupe, cursor paging, mailto switch, 429 retry/backoff, long Retry-After, 5xx, malformed body, missing module, settings listener, popup/share key parity, citing lists, per-refresh/page/daily/snapshot caps, option on/off)
+    - injected-bug spot checks on the new completeness rule, snapshot cap, option-off cleanup and long Retry-After guard were each caught
+    - a few read-only requests to api.openalex.org confirmed the response shape (meta.next_cursor, full-URL ids and DOIs) and that sort, select and cursor combine on filter=cites
+  open_items:
+    - not loaded unpacked in a real browser; the options page and popup were not rendered and screenshots were not regenerated
+    - adding a host permission makes Chrome ask existing users to approve the update before re-enabling the extension; OpenAlex serves Access-Control-Allow-Origin * so the source could instead rely on CORS or the existing optional host permission
+    - OpenAlex now meters requests without an API key against a shared per-IP daily budget (about 1,000 list requests observed); an optional api_key field may be worth adding
+    - OpenAlex is not integrated into the CiteBeat Combined dedup layer

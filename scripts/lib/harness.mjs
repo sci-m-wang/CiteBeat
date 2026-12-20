@@ -14,6 +14,8 @@ export const SRC_PATH = path.resolve(process.argv[2] || path.join(ROOT, 'backgro
 export const SRC = fs.readFileSync(SRC_PATH, 'utf8');
 const CC_PATH = path.join(ROOT, 'crosscheck.js');
 const CC_SRC = fs.existsSync(CC_PATH) ? fs.readFileSync(CC_PATH, 'utf8') : '';
+const OA_PATH = path.join(ROOT, 'openalex.js');
+const OA_SRC = fs.existsSync(OA_PATH) ? fs.readFileSync(OA_PATH, 'utf8') : '';
 
 export const say = console.log.bind(console);
 if (!process.env.VERBOSE) {
@@ -158,15 +160,19 @@ export async function makeEnv(initial, fetchHandler, opts = {}) {
     const body = await fetchHandler(String(url), init);
     const status = body.status ?? 200;
     const text = typeof body.body === 'string' ? body.body : JSON.stringify(body.body ?? {});
-    return { status, ok: status >= 200 && status < 300, text: async () => text, json: async () => JSON.parse(text) };
+    const headers = body.headers || {};
+    return { status, ok: status >= 200 && status < 300, text: async () => text, json: async () => JSON.parse(text),
+             headers: { get: (name) => headers[name] ?? headers[String(name).toLowerCase()] ?? null } };
   };
 
   const wanted = ['updateCitations', 'healPoisonedState', 'ensureStorageSchema', 'maybeReportSnapshot',
-                  'restoreBadgeFromStorage', 'shouldSkipBootRefresh', 'ccTick', 'ccLoad', 'ccExclusive', 'ccBoot'];
+                  'restoreBadgeFromStorage', 'shouldSkipBootRefresh', 'ccTick', 'ccLoad', 'ccExclusive', 'ccBoot',
+                  'buildSnapshot', 'oaSyncCitingLists', 'oaExclusive'];
   const exported = wanted.filter(n => new RegExp(`function ${n}\\b`).test(SRC));
-  // opts.noCrossCheck reproduces importScripts failing in the real worker.
+  // opts.noCrossCheck / opts.noOpenAlex reproduce importScripts failing in the real worker.
   const cc = opts.noCrossCheck ? '' : CC_SRC;
-  const code = `const chrome = globalThis.__chrome;\nconst fetch = globalThis.__fetch;\n${cc}\n${SRC}\nexport { ${exported.join(', ')} };`;
+  const oa = opts.noOpenAlex ? '' : OA_SRC;
+  const code = `const chrome = globalThis.__chrome;\nconst fetch = globalThis.__fetch;\n${cc}\n${oa}\n${SRC}\nexport { ${exported.join(', ')} };`;
   const mod = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64') + `#${Math.random()}`);
 
   const send = (msg) => new Promise((resolve) => {
