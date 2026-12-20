@@ -11,7 +11,8 @@
   ],
   "host_permissions": [
     "https://scholar.google.com/*",
-    "https://api.semanticscholar.org/*"
+    "https://api.semanticscholar.org/*",
+    "https://api.openalex.org/*"
   ],
   "optional_host_permissions": [
     "https://*/*",

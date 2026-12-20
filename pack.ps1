@@ -15,7 +15,7 @@ if (Test-Path $zip) { Remove-Item -Force $zip }
 New-Item -ItemType Directory -Path $out -Force | Out-Null
 
 # Files that belong to the extension. Keep in step with pack.sh.
-Copy-Item manifest.json, background.js, crosscheck.js -Destination $out
+Copy-Item manifest.json, background.js, crosscheck.js, openalex.js -Destination $out
 foreach ($d in @('icons', 'popup', 'options', 'share', '_locales')) {
   Copy-Item -Recurse $d -Destination (Join-Path $out $d)
 }
@@ -34,5 +34,5 @@ Write-Output "  - $out\   (load unpacked here)"
 Write-Output "  - $zip   ($count entries)"
 
 # importScripts() fails the whole worker if the file is absent, so check.
-$missing = @('manifest.json', 'background.js', 'crosscheck.js') | Where-Object { $names -notcontains $_ }
+$missing = @('manifest.json', 'background.js', 'crosscheck.js', 'openalex.js') | Where-Object { $names -notcontains $_ }
 if ($missing) { throw "zip is missing: $($missing -join ', ')" }

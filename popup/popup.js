@@ -35,6 +35,7 @@ function baselineModeLabel(settings) {
 function getSource(settings) {
   if (!settings) return 'scholar';
   if (settings.source === 'semanticscholar') return 'semanticscholar';
+  if (settings.source === 'openalex') return 'openalex';
   if (settings.source === 'combined') return 'combined';
   return 'scholar';
 }
@@ -42,6 +43,7 @@ function getSource(settings) {
 function sourceLabel(settings) {
   const src = getSource(settings);
   if (src === 'semanticscholar') return 'Semantic Scholar';
+  if (src === 'openalex') return 'OpenAlex';
   if (src === 'combined') return 'CiteBeat 综合';
   return 'Google Scholar';
 }
@@ -50,12 +52,20 @@ function getActiveAuthorId(settings) {
   if (!settings) return '';
   const src = getSource(settings);
   if (src === 'semanticscholar') return settings.semanticScholarId || '';
+  if (src === 'openalex') return openAlexKey(settings);
   if (src === 'combined') {
     return (settings.scholarId && settings.semanticScholarId)
       ? `${settings.scholarId}|${settings.semanticScholarId}`
       : '';
   }
   return settings.scholarId || '';
+}
+
+// Must equal the worker's key. The options page saves the ids normalised, so
+// the raw strings give the same key if openalex.js failed to load.
+function openAlexKey(settings) {
+  if (typeof OpenAlex !== 'undefined') return OpenAlex.authorKey(settings);
+  return [settings.openAlexIds, settings.openAlexOrcid].map(v => String(v || '').trim()).filter(Boolean).join('|');
 }
 
 function getTrackingKey(settings) {
@@ -335,6 +345,7 @@ async function render() {
   const configured = !!settings && (
     (source === 'semanticscholar' && !!settings.semanticScholarId) ||
     (source === 'scholar' && !!settings.scholarId) ||
+    (source === 'openalex' && !!openAlexKey(settings)) ||
     (source === 'combined' && !!settings.scholarId && !!settings.semanticScholarId)
   );
 

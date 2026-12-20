@@ -1,12 +1,15 @@
 // background.js — service worker
-// Supports three sources: Google Scholar, Semantic Scholar, and CiteBeat
-// Combined (deduplicated union of both).
+// Supports four sources: Google Scholar, Semantic Scholar, OpenAlex, and
+// CiteBeat Combined (deduplicated union of Google Scholar and Semantic Scholar).
 // Tracks per-paper citations and surfaces papers with growth since baseline.
 
 const DEFAULT_SETTINGS = {
-  source: 'scholar',          // 'scholar' | 'semanticscholar' | 'combined'
+  source: 'scholar',          // 'scholar' | 'semanticscholar' | 'openalex' | 'combined'
   scholarId: '',              // Google Scholar user id (user must set in options)
   semanticScholarId: '',      // Semantic Scholar author id (user must set in options)
+  openAlexIds: '',            // OpenAlex author id(s), comma separated: profiles are often split
+  openAlexOrcid: '',          // optional ORCID; its works are unioned with the ids above
+  openAlexMailto: '',         // optional contact email for OpenAlex (mailto=); empty = not sent
   periodMinutes: 30,
   baselineMode: 'manual',     // 'manual' | 'weekly' | 'monthly' | 'interval'
   baselineIntervalDays: 10,
@@ -70,6 +73,22 @@ const CC_GS_ODD_PAGE_COOLDOWN_MS = 30 * 60 * 1000;
 const CC_S2_BACKOFF_MS = 10 * 60 * 1000;
 const CC_MAX_FAILURES = 3;
 const CC_FAILURE_PARK_MS = 6 * 60 * 60 * 1000;
+
+// --- OpenAlex (the pure logic is in openalex.js) ---
+// Same rule as crosscheck.js: a missing file disables only this source.
+try {
+  importScripts('openalex.js');
+} catch (err) {
+  console.error('[openalex] module failed to load; source disabled:', err);
+}
+const OA_BACKOFF_KEY = 'openAlexBackoff';
+const OA_REQUEST_GAP_MS = 1000;                // OpenAlex requests are strictly sequential
+const OA_TIMEOUT_MS = 20000;
+const OA_MAX_ATTEMPTS = 3;
+const OA_RETRY_BASE_MS = 2000;                 // 2s, then 4s; honours Retry-After up to the cap
+const OA_RETRY_MAX_MS = 10000;
+const OA_BACKOFF_MS = 30 * 60 * 1000;          // after retries are spent on a 429
+const OA_WORKS_PAGE_CAP = 25;                  // 25 x 200 = 5,000 works per id group / ORCID
 
 // ---------- Storage helpers ----------
 async function ensureStorageSchema() {
@@ -508,6 +527,99 @@ async function fetchSemanticScholar(authorId) {
   return { total, papers, metrics };
 }
 
+// ---------- Source: OpenAlex ----------
+// A free JSON API. Requests go one at a time with a pause between them, a 429
+// is retried twice (honouring Retry-After up to a short cap) and then backs the
+// whole source off.
+
+class OaRateLimited extends Error {
+  constructor(message, retryAfterMs) { super(message); this.retryAfterMs = retryAfterMs || 0; }
+}
+
+function oaAvailable() { return typeof OpenAlex !== 'undefined'; }
+
+function oaRetryAfterMs(res) {
+  const raw = res && res.headers && typeof res.headers.get === 'function' ? res.headers.get('Retry-After') : null;
+  const secs = Number(raw);
+  return Number.isFinite(secs) && secs > 0 ? secs * 1000 : 0;
+}
+
+async function oaGetJson(url) {
+  let status = 0;
+  let retryAfter = 0;
+  for (let attempt = 1; attempt <= OA_MAX_ATTEMPTS; attempt++) {
+    const res = await fetchWithTimeout(url, { credentials: 'omit', headers: { 'Accept': 'application/json' } }, OA_TIMEOUT_MS);
+    if (res.ok) {
+      try { return await res.json(); } catch (_) { throw new Error('OpenAlex 返回的不是 JSON'); }
+    }
+    status = res.status;
+    retryAfter = oaRetryAfterMs(res);
+    if (status !== 429 && status < 500) break;
+    // A long Retry-After (the daily budget is spent) is not worth waiting out here.
+    if (retryAfter > OA_RETRY_MAX_MS) break;
+    if (attempt < OA_MAX_ATTEMPTS) await ccSleep(retryAfter || OA_RETRY_BASE_MS * attempt);
+  }
+  if (status === 429) throw new OaRateLimited('OpenAlex 限流（HTTP 429）', retryAfter);
+  throw new Error(`OpenAlex HTTP ${status}`);
+}
+
+async function oaBackoffUntil() {
+  const stored = await chrome.storage.local.get(OA_BACKOFF_KEY);
+  const b = stored[OA_BACKOFF_KEY];
+  return b && Number(b.until) > Date.now() ? Number(b.until) : 0;
+}
+
+async function oaApplyBackoff(err) {
+  const until = Date.now() + Math.max(OA_BACKOFF_MS, err.retryAfterMs || 0);
+  await chrome.storage.local.set({ [OA_BACKOFF_KEY]: { until, reason: String(err.message || err).slice(0, 200) } });
+  return until;
+}
+
+async function fetchOpenAlex(settings) {
+  const cfg = OpenAlex.readConfig(settings);
+  const until = await oaBackoffUntil();
+  if (until) {
+    throw new Error(`OpenAlex 暂时限流，约 ${ccClock(until)} 后恢复，已保留上次数据`);
+  }
+  const papers = {};
+  let requests = 0;
+  let truncated = false;
+  try {
+    for (const filter of OpenAlex.worksFilters(cfg.ids, cfg.orcid)) {
+      let cursor = '*';
+      for (let page = 0; ; page++) {
+        if (page >= OA_WORKS_PAGE_CAP) { truncated = true; break; }
+        if (requests++ > 0) await ccSleep(OA_REQUEST_GAP_MS);
+        const parsed = OpenAlex.parsePage(await oaGetJson(OpenAlex.buildWorksUrl(filter, cursor, cfg.mailto)));
+        if (!parsed) throw new Error('OpenAlex 返回的作品列表无法识别，已保留上次数据');
+        OpenAlex.mergeWorks(papers, parsed.results);
+        if (!parsed.nextCursor || parsed.results.length === 0) break;
+        cursor = parsed.nextCursor;
+      }
+    }
+  } catch (err) {
+    if (err instanceof OaRateLimited) await oaApplyBackoff(err);
+    throw err;
+  }
+
+  const summed = sumCitations(papers);
+  const metrics = {
+    hIndex: computeHIndex(papers),
+    i10Index: computeI10Index(papers),
+    hIndexSource: 'computed',
+    i10IndexSource: 'computed'
+  };
+  console.log('[OpenAlex] works=%s (ids=%s, orcid=%s), total=%s, requests=%s',
+    Object.keys(papers).length, cfg.ids.length, cfg.orcid ? 'yes' : 'no', summed, requests);
+  const limit = OA_WORKS_PAGE_CAP * OpenAlex.PER_PAGE;
+  return {
+    total: String(summed),
+    papers,
+    metrics,
+    partialWarning: truncated ? `OpenAlex 单个作者条目超过 ${limit} 篇作品，只统计了前 ${limit} 篇` : ''
+  };
+}
+
 // ---------- Utilities ----------
 function stripTags(s) { return String(s).replace(/<[^>]*>/g, ''); }
 function decodeHtml(s) {
@@ -528,6 +640,7 @@ function parseTotal(text) {
 }
 function getActiveAuthorId(settings) {
   if (settings.source === 'semanticscholar') return settings.semanticScholarId;
+  if (settings.source === 'openalex') return oaAvailable() ? OpenAlex.authorKey(settings) : '';
   if (settings.source === 'combined') {
     return (settings.scholarId && settings.semanticScholarId)
       ? `${settings.scholarId}|${settings.semanticScholarId}`
@@ -536,6 +649,7 @@ function getActiveAuthorId(settings) {
   return settings.scholarId;
 }
 function getProfileUrl(settings) {
+  if (settings.source === 'openalex') return oaAvailable() ? OpenAlex.profileUrl(settings) : '';
   if (settings.source === 'semanticscholar') {
     return settings.semanticScholarId
       ? `https://www.semanticscholar.org/author/${encodeURIComponent(settings.semanticScholarId)}`
@@ -723,6 +837,10 @@ async function updateCitations(opts = {}) {
     if (settings.source === 'semanticscholar') {
       if (!settings.semanticScholarId) throw new Error('未设置 Semantic Scholar 作者 ID，请在扩展选项页填写');
       result = await fetchSemanticScholar(settings.semanticScholarId);
+    } else if (settings.source === 'openalex') {
+      if (!oaAvailable()) throw new Error('OpenAlex 模块未能加载');
+      if (!OpenAlex.authorKey(settings)) throw new Error('未设置 OpenAlex 作者 ID 或 ORCID，请在扩展选项页填写');
+      result = await fetchOpenAlex(settings);
     } else if (settings.source === 'combined') {
       if (!settings.scholarId || !settings.semanticScholarId) {
         throw new Error('“CiteBeat 综合”来源需要同时填写 Google Scholar 和 Semantic Scholar 作者 ID');
@@ -971,9 +1089,9 @@ async function buildSnapshot() {
     ? stored.metrics
     : null;
 
-  const provider = settings.source === 'semanticscholar'
-    ? 'semanticscholar'
-    : (settings.source === 'combined' ? 'combined' : 'scholar');
+  const provider = ['semanticscholar', 'openalex', 'combined'].includes(settings.source)
+    ? settings.source
+    : 'scholar';
   const sourceBlock = {
     provider,
     authorId,
@@ -990,6 +1108,9 @@ async function buildSnapshot() {
       scholar: `https://scholar.google.com/citations?user=${encodeURIComponent(settings.scholarId)}`,
       semanticscholar: `https://www.semanticscholar.org/author/${encodeURIComponent(settings.semanticScholarId)}`
     };
+  } else if (provider === 'openalex' && oaAvailable()) {
+    const cfg = OpenAlex.readConfig(settings);
+    sourceBlock.authorIds = { openalex: cfg.ids, orcid: cfg.orcid || null };
   }
 
   const metricsBlock = {
@@ -2145,7 +2266,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
   // First-time install with no ID: open options page so user can configure.
   if (details && details.reason === 'install') {
     const s = await getSettings();
-    if (!s.scholarId && !s.semanticScholarId) {
+    if (!s.scholarId && !s.semanticScholarId && !s.openAlexIds && !s.openAlexOrcid) {
       chrome.action.setBadgeBackgroundColor({ color: '#b00020' });
       chrome.action.setBadgeText({ text: 'SET' });
       try { chrome.runtime.openOptionsPage(); } catch (_) {}
@@ -2179,7 +2300,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 // Only the identity of the data source warrants a fresh fetch. Editing the
 // refresh interval or the reporting target must not hit Scholar, which answers
 // with a captcha page once it gets suspicious about request volume.
-const FETCH_SETTING_KEYS = ['source', 'scholarId', 'semanticScholarId'];
+const FETCH_SETTING_KEYS = ['source', 'scholarId', 'semanticScholarId', 'openAlexIds', 'openAlexOrcid'];
 function fetchSourceChanged(change) {
   const before = (change && change.oldValue) || {};
   const after = (change && change.newValue) || {};
